@@ -2296,6 +2296,11 @@
     </div>
 
     <div class="controls">
+      <nav class="segmented" aria-label="言語 / 语言" style="display:inline-flex;gap:0.3rem;align-items:center;padding:0.2rem 0.45rem">
+        <a href="/?lang=ja" lang="ja" hreflang="ja" style="color:inherit;text-decoration:none">日本語</a>
+        <span aria-hidden="true">·</span>
+        <a href="/?lang=zh" lang="zh-CN" hreflang="zh-CN" style="color:inherit;text-decoration:none">中文</a>
+      </nav>
       <div class="segmented" role="group" aria-label="时间范围过滤">
         <button type="button" data-days="today">今日</button>
         <button type="button" data-days="7">7天</button>
@@ -3263,6 +3268,16 @@
 
   <script>
     let currentSnapshot = null;
+    const dashboardLanguage = document.documentElement.lang === 'ja' ? 'ja' : 'zh';
+    const dashboardDateLocale = dashboardLanguage === 'ja' ? 'ja-JP' : 'en-US';
+    async function dashboardFetch(input, init) {
+      const url = new URL(input, window.location.href);
+      if (url.origin === window.location.origin && url.pathname.startsWith('/api/')) {
+        url.searchParams.set('lang', dashboardLanguage);
+        return window.fetch(url, init);
+      }
+      return window.fetch(input, init);
+    }
     let selectedDays = '30';
     let selectedPlatform = 'all';
     let selectedChartMetric = 'cost';
@@ -3740,15 +3755,18 @@
 
     async function fetchSnapshot(force = false) {
       const statusEl = document.getElementById('scan-status');
-      statusEl.textContent = force ? 'SYNCING LIVE...' : 'SYNCING...';
+      statusEl.textContent = dashboardLanguage === 'ja'
+        ? (force ? '公式の利用枠を同期中…' : '集計中…')
+        : (force ? 'SYNCING LIVE...' : 'SYNCING...');
       try {
         const forceParam = force ? '&force=1' : '';
-        const res = await fetch(`/api/snapshot?days=${selectedDays}&tz=${encodeURIComponent(selectedTimezone)}${forceParam}`);
+        const res = await dashboardFetch(`/api/snapshot?days=${selectedDays}&tz=${encodeURIComponent(selectedTimezone)}${forceParam}`);
         currentSnapshot = await res.json();
         if (!currentSnapshot || Number(currentSnapshot.engineVersion || 0) < 10) {
           if (upgradePollRetries < 2) {
             upgradePollRetries += 1;
-            statusEl.textContent = `RECONNECTING (${upgradePollRetries}/2)...`;
+            const reconnecting = dashboardLanguage === 'ja' ? '再接続中' : 'RECONNECTING';
+            statusEl.textContent = `${reconnecting} (${upgradePollRetries}/2)...`;
             setTimeout(() => fetchSnapshot(force), 600);
             return;
           }
@@ -3761,10 +3779,12 @@
         }
         const tStr = fmtTz8HMS(currentSnapshot.generatedAt);
         const tzBadge = selectedTimezone === 'America/New_York' ? 'ET' : 'UTC+8';
-        statusEl.textContent = `SYNC ${currentSnapshot.scanDurationMs}ms · ${tStr} (${tzBadge})`;
+        const updated = dashboardLanguage === 'ja' ? '更新' : 'SYNC';
+        statusEl.textContent = `${updated} ${currentSnapshot.scanDurationMs}ms · ${tStr} (${tzBadge})`;
         renderAll();
       } catch (err) {
-        statusEl.textContent = 'ERR: ' + err.message;
+        const error = dashboardLanguage === 'ja' ? 'エラー · ' : 'ERR: ';
+        statusEl.textContent = error + err.message;
       }
     }
 
@@ -4077,7 +4097,7 @@
             if (val > maxVal) maxVal = val;
 
             // Monthly accumulation for most active month
-            const mKey = cur.toLocaleString('en-US', { month: 'long' });
+            const mKey = cur.toLocaleString(dashboardDateLocale, { month: 'long' });
             monthSums[mKey] = (monthSums[mKey] || 0) + val;
 
             // Most active day tracking
@@ -4085,7 +4105,7 @@
               maxDayObj = {
                 date: dStr,
                 val,
-                displayDate: cur.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+                displayDate: cur.toLocaleString(dashboardDateLocale, { month: 'short', day: 'numeric', year: 'numeric' })
               };
             }
 
@@ -4101,7 +4121,7 @@
           days.push({
             date: dStr,
             dayOfWeek: d,
-            month: cur.toLocaleString('en-US', { month: 'short' }),
+            month: cur.toLocaleString(dashboardDateLocale, { month: 'short' }),
             val,
             data,
             isFuture
@@ -4171,9 +4191,9 @@
 
       // Weekday labels on the left
       const weekdayLabels = [
-        { label: 'Mon', row: 1 },
-        { label: 'Wed', row: 3 },
-        { label: 'Fri', row: 5 }
+        { label: dashboardLanguage === 'ja' ? '月' : 'Mon', row: 1 },
+        { label: dashboardLanguage === 'ja' ? '水' : 'Wed', row: 3 },
+        { label: dashboardLanguage === 'ja' ? '金' : 'Fri', row: 5 }
       ];
       weekdayLabels.forEach(wl => {
         const wy = (startY + wl.row * stepY + tileH * 0.78).toFixed(1);
@@ -5996,7 +6016,7 @@
       btnEl.disabled = true;
       btnEl.textContent = '同步官方中...';
       try {
-        const res = await fetch('/api/quota-sync', {
+        const res = await dashboardFetch('/api/quota-sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ pool, clearStaleManual: true })
@@ -6051,7 +6071,7 @@
       btn.disabled = true;
       btn.textContent = '恢复中...';
       try {
-        const res = await fetch('/api/quota-reset/revert', {
+        const res = await dashboardFetch('/api/quota-reset/revert', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ pool: selectedResetPool })
@@ -6095,7 +6115,7 @@
         document.querySelectorAll('#timezone-toggle button').forEach(b => {
           b.classList.toggle('active', b.dataset.tz === selectedTimezone);
         });
-        await fetch('/api/settings', {
+        await dashboardFetch('/api/settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ timezone: selectedTimezone })
@@ -6130,7 +6150,7 @@
       const oldText = btn.textContent;
       btn.textContent = '🟣 启动中...';
       try {
-        const res = await fetch('/api/launch-widget', { method: 'POST' });
+        const res = await dashboardFetch('/api/launch-widget', { method: 'POST' });
         const data = await res.json();
         btn.textContent = data.ok ? '✅ 已呼出' : '⚠️ 失败';
       } catch {
@@ -6158,7 +6178,7 @@
         antigravityPlan: document.getElementById('select-agy-plan').value,
         gptPlan: document.getElementById('select-gpt-plan').value
       };
-      await fetch('/api/settings', {
+      await dashboardFetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { exec, execSync, spawn } from 'node:child_process';
 import * as initialCollector from './collector.mjs';
+import { localizeApiPayload, localizeDashboardHtml, resolveLanguage } from './japanese.mjs';
 
 const PORT = Number(process.env.PORT || 4321);
 const PUBLIC_DIR = path.resolve(import.meta.dirname, '..', 'public');
@@ -73,10 +74,12 @@ function openBrowser(url) {
   }
 }
 
-function sendJson(res, status, data) {
-  const body = JSON.stringify(data);
+function sendJson(res, status, data, language = 'zh') {
+  const body = JSON.stringify(localizeApiPayload(data, language));
   res.writeHead(status, {
+    Vary: 'Accept-Language',
     'Content-Type': 'application/json; charset=utf-8',
+    'Content-Language': language === 'ja' ? 'ja' : 'zh-CN',
     'Cache-Control': 'no-store'
   });
   res.end(body);
@@ -99,8 +102,10 @@ function readJsonBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
+  let language = 'zh';
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    language = resolveLanguage(req, url);
 
     if (req.method === 'GET' && url.pathname === '/api/snapshot') {
       const daysParam = url.searchParams.get('days') || '30';
@@ -111,27 +116,27 @@ const server = http.createServer(async (req, res) => {
       const collector = await getCollector();
       const snapshot = await collector.getDashboardSnapshot({ days, tz, force });
       snapshot.hookScriptPath = HOOK_SCRIPT_PATH;
-      return sendJson(res, 200, snapshot);
+      return sendJson(res, 200, snapshot, language);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/settings') {
       const body = await readJsonBody(req);
       const collector = await getCollector();
       const updated = collector.saveUserSettings(body);
-      return sendJson(res, 200, { ok: true, settings: updated });
+      return sendJson(res, 200, { ok: true, settings: updated }, language);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/live-quota') {
       const body = await readJsonBody(req);
-      if (!body.platform) return sendJson(res, 400, { error: 'Missing platform' });
+      if (!body.platform) return sendJson(res, 400, { error: 'Missing platform' }, language);
       const collector = await getCollector();
       const updated = collector.saveLiveQuota(body.platform, body);
-      return sendJson(res, 200, { ok: true, liveQuota: updated });
+      return sendJson(res, 200, { ok: true, liveQuota: updated }, language);
     }
 
     if (req.method === 'GET' && url.pathname === '/api/quota-resets') {
       const collector = await getCollector();
-      return sendJson(res, 200, { ok: true, quotaResets: collector.getQuotaResetsState() });
+      return sendJson(res, 200, { ok: true, quotaResets: collector.getQuotaResetsState() }, language);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/quota-sync') {
@@ -141,30 +146,30 @@ const server = http.createServer(async (req, res) => {
         pool: body.pool || 'all',
         clearStaleManual: body.clearStaleManual !== false
       });
-      return sendJson(res, 200, result);
+      return sendJson(res, 200, result, language);
     }
 
     if (req.method === 'POST' && (url.pathname === '/api/quota-reset' || url.pathname === '/api/quota-reset/revert')) {
       const body = await readJsonBody(req);
-      if (!body.pool) return sendJson(res, 400, { error: 'Missing pool' });
+      if (!body.pool) return sendJson(res, 400, { error: 'Missing pool' }, language);
       const collector = await getCollector();
       if (url.pathname === '/api/quota-reset/revert' || body.action === 'revert') {
         const result = collector.revertManualQuotaReset({ pool: body.pool });
-        return sendJson(res, 200, result);
+        return sendJson(res, 200, result, language);
       }
-      if (!body.mode) return sendJson(res, 400, { error: 'Missing mode (in_cycle | recalculate)' });
+      if (!body.mode) return sendJson(res, 400, { error: 'Missing mode (in_cycle | recalculate)' }, language);
       const result = await collector.triggerManualQuotaReset({
         pool: body.pool,
         mode: body.mode,
         resetAt: body.resetAt || null,
         note: body.note || ''
       });
-      return sendJson(res, 200, result);
+      return sendJson(res, 200, result, language);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/launch-widget') {
       const result = launchFloatingBall();
-      return sendJson(res, result.ok ? 200 : 500, result);
+      return sendJson(res, result.ok ? 200 : 500, result, language);
     }
 
     if (req.method === 'GET' && (url.pathname === '/voxel-orb.ico' || url.pathname === '/favicon.ico')) {
@@ -181,9 +186,13 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
       const htmlPath = path.join(PUBLIC_DIR, 'index.html');
-      const content = fs.readFileSync(htmlPath, 'utf8');
+      let content = fs.readFileSync(htmlPath, 'utf8').replace('<html lang="zh-CN">', `<html lang="${language === 'ja' ? 'ja' : 'zh-CN'}">`);
+      content = localizeDashboardHtml(content, language);
+      if (language === 'ja') content = content.replace('<title>AI USAGE // Google DeepMind Genie Style Dashboard</title>', '<title>AI利用状況 // Google DeepMind Genieスタイルのダッシュボード</title>');
       res.writeHead(200, {
+        Vary: 'Accept-Language',
         'Content-Type': 'text/html; charset=utf-8',
+        'Content-Language': language === 'ja' ? 'ja' : 'zh-CN',
         'Cache-Control': 'no-cache'
       });
       return res.end(content);
@@ -192,7 +201,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
   } catch (err) {
-    sendJson(res, 500, { error: err.message });
+    sendJson(res, 500, { error: err.message }, language);
   }
 });
 
