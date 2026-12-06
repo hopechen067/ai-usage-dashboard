@@ -45,6 +45,22 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rootDir = Split-Path -Parent $scriptDir
 $serverScript = Join-Path $scriptDir 'server.mjs'
 
+function Test-BackendHealth([int]$TargetPort = $Port, [int]$TimeoutMs = 1500) {
+  try {
+    $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$TargetPort/api/health")
+    $req.Method = "GET"
+    $req.Timeout = $TimeoutMs
+    $req.ReadWriteTimeout = $TimeoutMs
+    $req.Proxy = $null
+    $resp = $req.GetResponse()
+    $ok = ([int]$resp.StatusCode -eq 200)
+    $resp.Close()
+    return $ok
+  } catch {
+    return $false
+  }
+}
+
 try {
 
 # Ensure single instance using a Local EventWaitHandle + Mutex
@@ -54,7 +70,7 @@ $mutexName = "Local\AiUsageFloatingBallMutex_$Port"
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
 if (-not $createdNew) {
-  if (Test-Path $serverScript) {
+  if ((Test-Path $serverScript) -and -not (Test-BackendHealth $Port 1200)) {
     try {
       Start-Process -FilePath $script:nodeExe -ArgumentList "`"$serverScript`"" -WorkingDirectory $rootDir -WindowStyle Hidden | Out-Null
     } catch {}
@@ -1080,7 +1096,11 @@ function Set-QuotaMeter(
 
   $ctrlHud["Pct$key"].Text = $displayPct
   $ctrlHud["Pct$key"].Foreground = New-Brush $activeColor
-  $ctrlHud["Meta$key"].Text = "${turns}$($UI.turnsUnit) / `$$("{0:N1}" -f $costUsd)/`$$("{0:N0}" -f $budgetUsd)"
+  $ctrlHud["Meta$key"].Text = if ($budgetUsd -gt 0.0) {
+    "${turns}$($UI.turnsUnit) / `$$("{0:N1}" -f $costUsd)/`$$("{0:N0}" -f $budgetUsd)"
+  } else {
+    "${turns}$($UI.turnsUnit) / `$$("{0:N1}" -f $costUsd)"
+  }
   $ctrlHud["Reset$key"].Text = Format-ResetCountdown $resetsAt $turns
 
   # Fill fraction: if showRemaining is true, show remaining energy cells; otherwise show used cells
@@ -1227,19 +1247,43 @@ function Render-Snapshot($snap) {
   # 2.5 OpenAI Codex / GPT Quota
   $qo = $snap.quotaStatus.gpt
   $o5Used = 0.0
+  $oBarUsed = 0.0
   if ($null -ne $qo) {
     $o5Used = [double]$qo.fiveHour.usedPercentage
     $o5Rem = [double]$qo.fiveHour.remainingPercentage
     $o7Used = [double]$qo.sevenDay.usedPercentage
     $o7Rem = [double]$qo.sevenDay.remainingPercentage
+    $oHas5h = ($null -eq $qo.fiveHour.supported) -or ([bool]$qo.fiveHour.supported)
 
-    $oPlanShort = ($qo.planName -split ' ')[0..1] -join ' '
+    $oPlanShort = if ($null -ne $qo.shortPlanName -and -not [string]::IsNullOrWhiteSpace([string]$qo.shortPlanName)) {
+      [string]$qo.shortPlanName
+    } else {
+      ([string]$qo.planName -replace '^ChatGPT\s+', '' -replace '\s*\([^)]*\)\s*', '').Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($oPlanShort)) { $oPlanShort = "GPT" }
     $ctrlHud.GptRoiText.Text = "$oPlanShort | $($UI.roiPrefix)$([int]$qo.thirtyDay.roiPercentage)%"
 
-    Set-QuotaMeter 'O5H' $o5Used $o5Rem ([double]$qo.fiveHour.costUsd) ([double]$qo.fiveHourBudgetUsd) ([int]$qo.fiveHour.turns) ([string]$qo.fiveHour.resetsAt) "#10B981"
+    if ($oHas5h) {
+      Set-QuotaMeter 'O5H' $o5Used $o5Rem ([double]$qo.fiveHour.costUsd) ([double]$qo.fiveHourBudgetUsd) ([int]$qo.fiveHour.turns) ([string]$qo.fiveHour.resetsAt) "#10B981"
+      Set-MiniBallBar 'O' $o5Used $o5Rem "#10B981"
+      $oBarUsed = $o5Used
+    } else {
+      $ctrlHud.PctO5H.Text = $UI.no5hLimit
+      $ctrlHud.PctO5H.Foreground = New-Brush "#10B981"
+      $o5Turns = [int]$qo.fiveHour.turns
+      $o5Cost = [double]$qo.fiveHour.costUsd
+      $ctrlHud.MetaO5H.Text = "${o5Turns}$($UI.turnsUnit) / `$$("{0:N1}" -f $o5Cost)"
+      $ctrlHud.ResetO5H.Text = $UI.weeklyOnlyTag
+      $offHexO = if ($state.theme -eq 'light') { "#E2E8F0" } else { "#222631" }
+      $offBrushO = New-Brush $offHexO
+      $cellsO = $voxelBars['O5H']
+      for ($i = 0; $i -lt 12; $i++) { $cellsO[$i].Background = $offBrushO }
+      # No 5H cap: display 7D remaining % on taskbar strip & floating ball mini bar
+      Set-MiniBallBar 'O' $o7Used $o7Rem "#10B981"
+      $oBarUsed = $o7Used
+    }
     Set-QuotaMeter 'O7D' $o7Used $o7Rem ([double]$qo.sevenDay.costUsd) ([double]$qo.sevenDayBudgetUsd) ([int]$qo.sevenDay.turns) ([string]$qo.sevenDay.resetsAt) "#10B981"
     Set-SevenDayResetMeta 'O7D' $UI.o7d $qo.sevenDay
-    Set-MiniBallBar 'O' $o5Used $o5Rem "#10B981"
   }
 
   # 3. Antigravity Quota (Gemini + 3P)
@@ -1273,8 +1317,8 @@ function Render-Snapshot($snap) {
     }
   }
 
-  # Status Dot color by max 5h usage
-  $maxUsed = [Math]::Max([Math]::Max($c5Used, $o5Used), [Math]::Max($g5Used, $tp5Used))
+  # Status Dot color by max active quota usage
+  $maxUsed = [Math]::Max([Math]::Max($c5Used, $oBarUsed), [Math]::Max($g5Used, $tp5Used))
   $dotBrush = if ($maxUsed -ge 85.0) {
     New-Brush "#D95C5C"
   } elseif ($maxUsed -ge 65.0) {
@@ -1288,36 +1332,33 @@ function Render-Snapshot($snap) {
 
 # Async HTTP Client & Auto-Start Server Logic
 $httpClient = New-Object System.Net.Http.HttpClient
-$httpClient.Timeout = [TimeSpan]::FromSeconds(8)
+$httpClient.Timeout = [TimeSpan]::FromSeconds(20)
 $apiUrl = "http://127.0.0.1:$Port/api/snapshot?days=today"
 $webUrl = "http://127.0.0.1:$Port"
 
 $script:pendingTask = $null
 $script:pendingResetTask = $null
 $script:lastFetchTime = [DateTime]::MinValue
-$script:serverStartAttempted = $false
+$script:lastServerStartAttempt = [DateTime]::MinValue
+$script:consecutiveFailures = 0
+$script:nextPollDelaySec = 15.0
 
-function Invoke-QuotaResetAction([string]$poolKey, [string]$actionOrMode) {
+function Invoke-QuotaResetAction([string]$poolKey, [string]$actionOrMode = 'sync') {
   if ($null -ne $script:pendingResetTask -and -not $script:pendingResetTask.IsCompleted) { return }
   $ctrlHud.SyncText.Text = "SYNCING LIVE..."
-  if ($actionOrMode -eq 'sync') {
-    $endpoint = "http://127.0.0.1:$Port/api/quota-sync"
-    $bodyObj = @{ pool = $poolKey; clearStaleManual = $true }
-  } elseif ($actionOrMode -eq 'revert') {
-    $endpoint = "http://127.0.0.1:$Port/api/quota-reset/revert"
-    $bodyObj = @{ pool = $poolKey }
-  } else {
-    $endpoint = "http://127.0.0.1:$Port/api/quota-reset"
-    $bodyObj = @{ pool = $poolKey; mode = $actionOrMode }
-  }
+  $endpoint = "http://127.0.0.1:$Port/api/quota-sync"
+  $bodyObj = @{ pool = $poolKey }
   $jsonBody = $bodyObj | ConvertTo-Json -Compress
   $content = New-Object System.Net.Http.StringContent($jsonBody, [System.Text.Encoding]::UTF8, "application/json")
   $script:pendingResetTask = $httpClient.PostAsync($endpoint, $content)
 }
 
 function Start-BackendServerIfNeeded {
-  if ($script:serverStartAttempted) { return }
-  $script:serverStartAttempted = $true
+  param([switch]$ForceCheck)
+  $sinceLast = ([DateTime]::Now - $script:lastServerStartAttempt).TotalSeconds
+  if (-not $ForceCheck -and $sinceLast -lt 20.0) { return }
+  if (Test-BackendHealth $Port 1200) { return }
+  $script:lastServerStartAttempt = [DateTime]::Now
   if (Test-Path $serverScript) {
     try {
       Start-Process -FilePath $script:nodeExe -ArgumentList "`"$serverScript`"" -WorkingDirectory $rootDir -WindowStyle Hidden | Out-Null
@@ -1516,6 +1557,10 @@ $ctrlHud.BtnRefreshNow.Add_Click({
 })
 
 $ctrlHud.BtnOpenWeb.Add_Click({
+  if (-not (Test-BackendHealth $Port 800)) {
+    Start-BackendServerIfNeeded -ForceCheck
+    Start-Sleep -Milliseconds 600
+  }
   Start-Process $webUrl | Out-Null
 })
 
@@ -1624,7 +1669,13 @@ $miToggleHud.Add_Click({
   }
 })
 
-$miOpenWeb.Add_Click({ Start-Process $webUrl | Out-Null })
+$miOpenWeb.Add_Click({
+  if (-not (Test-BackendHealth $Port 800)) {
+    Start-BackendServerIfNeeded -ForceCheck
+    Start-Sleep -Milliseconds 600
+  }
+  Start-Process $webUrl | Out-Null
+})
 $miRefresh.Add_Click({ Request-SnapshotNow })
 $miTheme.Add_Click({
   $state.theme = if ($state.theme -eq 'dark') { 'light' } else { 'dark' }
@@ -1752,23 +1803,27 @@ $timer.Add_Tick({
       try {
         $jsonStr = $task.Result
         $snapObj = $jsonStr | ConvertFrom-Json
+        $script:consecutiveFailures = 0
+        $script:nextPollDelaySec = 15.0
         Render-Snapshot $snapObj
       } catch {
         $ctrlHud.SyncText.Text = "PARSE ERR"
         $ctrlHud.SyncText.Foreground = New-Brush "#F59E0B"
       }
     } else {
+      $script:consecutiveFailures += 1
       $ctrlHud.SyncText.Text = $UI.offline
       $ctrlHud.SyncText.Foreground = New-Brush "#F59E0B"
       $ctrlBall.StatusDot.Fill = New-Brush "#F59E0B"
       $ctrlBall.TbStatusDot.Fill = New-Brush "#F59E0B"
       Start-BackendServerIfNeeded
+      $script:nextPollDelaySec = 3.0
     }
   }
 
-  # 4. Trigger periodic poll every 15 seconds
+  # 4. Trigger periodic poll (15s normal, 3s fast reconnect on failure)
   $elapsedSec = ([DateTime]::Now - $script:lastFetchTime).TotalSeconds
-  if ($null -eq $script:pendingTask -and $elapsedSec -ge 15.0) {
+  if ($null -eq $script:pendingTask -and $elapsedSec -ge $script:nextPollDelaySec) {
     Request-SnapshotNow
   }
 })

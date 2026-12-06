@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY Context &amp; Usage</title>
+  <style>/*__INLINE_CSS__*/</style>
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span id="live-dot" class="live-dot" title="实时同步中"></span>
+        <span class="brand-title">AGY Monitor</span>
+        <span id="sync-time" class="sync-time">--:--:--</span>
+      </div>
+      <div class="topbar-controls">
+        <select id="conv-select" class="conv-select" aria-label="选择会话">
+          <option value="auto">自动追踪当前会话</option>
+        </select>
+        <button id="refresh-btn" class="icon-btn" type="button" title="立即刷新">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="active-session-bar" class="session-banner hidden">
+      <span id="active-session-title" class="session-title"></span>
+      <span id="active-session-mode" class="pill pill-muted">自动</span>
+    </div>
+
+    <main class="grid-layout">
+      <!-- 1. Context Structure & Size -->
+      <section class="card" id="context-card">
+        <div class="card-header">
+          <div class="card-title-row">
+            <h2 class="card-title">上下文结构</h2>
+            <span id="ctx-model-badge" class="pill pill-accent">-</span>
+          </div>
+          <div class="ctx-headline">
+            <span id="ctx-tokens" class="mono-strong">0 / -</span>
+            <span id="ctx-percent" class="ctx-pct mono-strong">-</span>
+          </div>
+        </div>
+
+        <div id="ctx-notice" class="notice-banner hidden"></div>
+
+        <div class="matrix-wrap">
+          <div id="ctx-matrix" class="ctx-matrix" role="img" aria-label="上下文占比矩阵"></div>
+          <div id="ctx-hover-readout" class="hover-readout">悬停格子查看分类详情 · 每格 ≈ 1% 窗口</div>
+        </div>
+
+        <div id="ctx-legend" class="legend-list"></div>
+
+        <div id="orch-section" class="orch-section hidden">
+          <div class="sub-heading">
+            <span>Orchestrator 双模型上下文</span>
+            <span id="orch-compactions" class="pill pill-muted hidden"></span>
+          </div>
+          <div id="orch-bars" class="orch-bars"></div>
+        </div>
+      </section>
+
+      <!-- 2. Prompt Cache Retention Countdown -->
+      <section class="card" id="cache-card">
+        <div class="card-header">
+          <div class="card-title-row">
+            <h2 class="card-title">缓存保存倒计时</h2>
+            <span id="cache-status-pill" class="pill pill-muted">-</span>
+          </div>
+          <div class="ttl-presets" id="ttl-presets" role="group" aria-label="缓存窗口预设">
+            <button type="button" class="seg-btn active" data-ttl="auto">自动</button>
+            <button type="button" class="seg-btn" data-ttl="300">5m</button>
+            <button type="button" class="seg-btn" data-ttl="900">15m</button>
+            <button type="button" class="seg-btn" data-ttl="3600">60m</button>
+          </div>
+        </div>
+
+        <div class="cache-main">
+          <div class="cache-timer-row">
+            <div class="cache-countdown-wrap">
+              <span id="cache-countdown" class="cache-countdown mono-strong">--:--</span>
+              <span id="cache-silence" class="cache-silence mono">已静默 --:--</span>
+            </div>
+            <div class="cache-window-tag mono" id="cache-window-tag">参考窗口 -</div>
+          </div>
+          <div class="progress-track">
+            <div id="cache-progress-bar" class="progress-fill fill-ok" style="width: 0%"></div>
+          </div>
+          <div id="cache-ttl-note" class="footnote">等待会话缓存数据...</div>
+        </div>
+
+        <div class="stat-strip">
+          <div class="stat-tile">
+            <span class="stat-label">本轮命中</span>
+            <span id="stat-last-hit" class="stat-val mono-strong">-</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-label">会话命中</span>
+            <span id="stat-sess-hit" class="stat-val mono-strong">-</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-label">输出速度</span>
+            <span id="stat-tps" class="stat-val mono-strong">-</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-label">首字延迟</span>
+            <span id="stat-ttft" class="stat-val mono-strong">-</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Antigravity Official Quota Pools -->
+      <section class="card" id="quota-card">
+        <div class="card-header">
+          <div class="card-title-row">
+            <h2 class="card-title">Antigravity 配额</h2>
+            <span id="quota-tier-pill" class="pill pill-accent hidden"></span>
+          </div>
+          <button id="refresh-quota-btn" class="ghost-btn" type="button">刷新额度</button>
+        </div>
+
+        <div id="quota-body" class="quota-groups">
+          <div class="empty-hint">正在读取 Antigravity 配额...</div>
+        </div>
+      </section>
+
+      <!-- 4. Antigravity Usage Summary -->
+      <section class="card" id="usage-card">
+        <div class="card-header">
+          <div class="card-title-row">
+            <h2 class="card-title">Antigravity 用量</h2>
+          </div>
+          <div class="ttl-presets" id="range-presets" role="group" aria-label="统计周期">
+            <button type="button" class="seg-btn active" data-range="today">今日</button>
+            <button type="button" class="seg-btn" data-range="7d">7天</button>
+            <button type="button" class="seg-btn" data-range="30d">30天</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-tile">
+            <span class="kpi-label">总 Token</span>
+            <span id="usage-total-tok" class="kpi-val mono-strong">-</span>
+          </div>
+          <div class="kpi-tile">
+            <span class="kpi-label">等值 API 成本</span>
+            <span id="usage-cost" class="kpi-val mono-strong">-</span>
+          </div>
+          <div class="kpi-tile">
+            <span class="kpi-label">缓存节省</span>
+            <span id="usage-saved" class="kpi-val mono-strong ok-text">-</span>
+          </div>
+          <div class="kpi-tile">
+            <span class="kpi-label">轮次 / 会话</span>
+            <span id="usage-turns" class="kpi-val mono-strong">-</span>
+          </div>
+        </div>
+
+        <div class="sub-heading">
+          <span>模型消耗占比（仅 Antigravity）</span>
+        </div>
+        <div id="usage-models" class="model-list"></div>
+      </section>
+    </main>
+
+    <div id="tooltip" class="floating-tooltip hidden" role="tooltip"></div>
+  </div>
+  <script>/*__INLINE_JS__*/</script>
+</body>
+</html>

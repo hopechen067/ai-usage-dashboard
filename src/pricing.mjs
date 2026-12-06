@@ -3,7 +3,7 @@
 
 import { resolveUnknownModel } from './model-registry.mjs';
 
-export const PRICING_VERSION = 18;
+export const PRICING_VERSION = 21;
 
 // Gemini 4 Frontier (Carbon & Argon) Official Rates:
 // Thinking effort (low / medium / high / xhigh) uses the exact same unit price!
@@ -13,6 +13,11 @@ export const PRICING_VERSION = 18;
 // Gemini 4 Hydrogen Official Rates: $1.50 Input / $7.50 Output / $0.075 Cache read (flat, implicit caching).
 export const ARGON_STANDARD_START_MS = Date.parse('2026-12-01T00:00:00Z');
 export const FLASH_STANDARD_START_MS = Date.parse('2027-01-01T00:00:00Z');
+// OpenAI ChatGPT Business fast mode (service_tier: fast / priority) promotional schedule:
+// Billed at standard (1x) rate through 2026-12-31 23:59:59 UTC; standard 2x fast rate resumes from 2027-01-01 00:00:00 UTC
+export const GPT_BUSINESS_FAST_STANDARD_START_MS = Date.parse('2027-01-01T00:00:00Z');
+// OpenAI GPT-6.2 Ultrafast official schedule: 3x promotional rate through 2027-02-28 UTC, 6x standard rate from 2027-03-01 UTC
+export const GPT_ULTRAFAST_STANDARD_START_MS = Date.parse('2027-03-01T00:00:00Z');
 
 export const GEMINI_ARGON_RATES = {
   intro: {
@@ -398,49 +403,6 @@ export const MODEL_PRICING = {
     quotaWeight: 0.75
   },
 
-  // Antigravity Orchestrator Modes (dynamically route between Carbon/Argon planning and Hydrogen execution;
-  // per-call gen_metadata bills each actual model turn directly, while fallback/mode entries use planner rates)
-  'gemini-pro-orchestrator': {
-    label: 'Orchestrator (Carbon)',
-    family: 'Orchestrator',
-    provider: 'Google',
-    inputPer1M: 2.0,
-    outputPer1M: 10.0,
-    cacheWritePer1M: 0.0,
-    cacheReadPer1M: 0.10,
-    quotaWeight: 1.0
-  },
-  'gemini-pro-orchestrator-argon': {
-    label: 'Orchestrator (Argon)',
-    family: 'Orchestrator',
-    provider: 'Google',
-    inputPer1M: 2.0,
-    outputPer1M: 10.0,
-    cacheWritePer1M: 0.0,
-    cacheReadPer1M: 0.10,
-    quotaWeight: 1.0
-  },
-  'gemini-pro-orchestrator-neon': {
-    label: 'Orchestrator (Neon)',
-    family: 'Orchestrator',
-    provider: 'Google',
-    inputPer1M: 3.00,
-    outputPer1M: 15.00,
-    cacheWritePer1M: 0.0,
-    cacheReadPer1M: 0.15,
-    quotaWeight: 1.5
-  },
-  'gemini-orchestrator-executor': {
-    label: 'Orchestrator · Hydrogen',
-    family: 'Orchestrator',
-    provider: 'Google',
-    inputPer1M: 1.50,
-    outputPer1M: 7.50,
-    cacheWritePer1M: 0.0,
-    cacheReadPer1M: 0.075,
-    quotaWeight: 0.75
-  },
-
   // Gemini 3.8 Flash family (Introductory: $0.75 / $3.75 / $0.075 through 2026-12-31)
   'gemini-flash-high': {
     label: 'Gemini 3.8 Flash (High)',
@@ -699,29 +661,77 @@ export const MODEL_PRICING = {
 
 export const SUBSCRIPTION_PLANS = {
   gpt: {
+    free: {
+      id: 'free',
+      name: 'ChatGPT Free ($0/月)',
+      monthlyPriceUsd: 0,
+      fiveHourBudgetUsd: 2.0,
+      sevenDayBudgetUsd: 10.0,
+      fiveHourTurnsSoftCap: 25,
+      hasFiveHourLimit: true
+    },
+    go: {
+      id: 'go',
+      name: 'ChatGPT Go ($8/月)',
+      monthlyPriceUsd: 8,
+      fiveHourBudgetUsd: 5.0,
+      sevenDayBudgetUsd: 30.0,
+      fiveHourTurnsSoftCap: 60,
+      hasFiveHourLimit: true
+    },
     plus: {
       id: 'plus',
       name: 'ChatGPT Plus ($20/月)',
       monthlyPriceUsd: 20,
-      fiveHourBudgetUsd: 26.5,
-      sevenDayBudgetUsd: 120.0,
-      fiveHourTurnsSoftCap: 160
+      fiveHourBudgetUsd: 12.0,
+      sevenDayBudgetUsd: 77.0,
+      fiveHourTurnsSoftCap: 160,
+      hasFiveHourLimit: true
     },
     team: {
       id: 'team',
       name: 'ChatGPT Team ($30/月)',
       monthlyPriceUsd: 30,
-      fiveHourBudgetUsd: 53.0,
-      sevenDayBudgetUsd: 240.0,
-      fiveHourTurnsSoftCap: 320
+      fiveHourBudgetUsd: 24.0,
+      sevenDayBudgetUsd: 154.0,
+      fiveHourTurnsSoftCap: 320,
+      hasFiveHourLimit: true
+    },
+    enterprise: {
+      id: 'enterprise',
+      name: 'ChatGPT Enterprise ($60/月)',
+      monthlyPriceUsd: 60,
+      fiveHourBudgetUsd: 48.0,
+      sevenDayBudgetUsd: 308.0,
+      fiveHourTurnsSoftCap: 640,
+      hasFiveHourLimit: true
+    },
+    prolite: {
+      id: 'prolite',
+      name: 'ChatGPT Pro Lite ($100/月)',
+      monthlyPriceUsd: 100,
+      fiveHourBudgetUsd: 60.0,
+      sevenDayBudgetUsd: 385.0,
+      fiveHourTurnsSoftCap: 800,
+      hasFiveHourLimit: true
+    },
+    business_premium: {
+      id: 'business_premium',
+      name: 'ChatGPT Business Premium ($125/月)',
+      monthlyPriceUsd: 125,
+      fiveHourBudgetUsd: 60.0,
+      sevenDayBudgetUsd: 385.0,
+      fiveHourTurnsSoftCap: 800,
+      hasFiveHourLimit: false
     },
     pro: {
       id: 'pro',
       name: 'ChatGPT Pro ($200/月)',
       monthlyPriceUsd: 200,
-      fiveHourBudgetUsd: 530.0,
-      sevenDayBudgetUsd: 2400.0,
-      fiveHourTurnsSoftCap: 3200
+      fiveHourBudgetUsd: 240.0,
+      sevenDayBudgetUsd: 1540.0,
+      fiveHourTurnsSoftCap: 3200,
+      hasFiveHourLimit: true
     }
   },
   claude: {
@@ -842,14 +852,18 @@ export function normalizeModelKey(rawModel = '') {
   if (m.includes('gpt-4o')) return 'gpt-4o';
   if (m === 'gpt-5' || /^gpt-5(\s*\(|-(high|medium|low|xhigh|minimal|202\d))/.test(m)) return 'gpt-5';
 
-  // Google Orchestrator Modes (must be checked before flash/argon/carbon)
-  if (m === 'gemini-orchestrator-executor' || m.includes('flash-worker-agy') || m.includes('orchestrator · hydrogen')) {
-    return 'gemini-orchestrator-executor';
+  // Google Orchestrator Modes -> normalize to actual underlying model
+  if (
+    m === 'gemini-orchestrator-executor' ||
+    m.includes('flash-worker-agy') ||
+    (m.includes('orchestrator') && m.includes('hydrogen'))
+  ) {
+    return 'gemini-4-hydrogen';
   }
   if (m.includes('orchestrator')) {
-    if (m.includes('argon')) return 'gemini-pro-orchestrator-argon';
-    if (m.includes('neon')) return 'gemini-pro-orchestrator-neon';
-    return 'gemini-pro-orchestrator';
+    if (m.includes('argon')) return 'gemini-4-argon';
+    if (m.includes('neon')) return 'gemini-4-neon';
+    return 'gemini-4-carbon';
   }
 
   const pickEffortSuffix = (allowXHigh = false) => {
@@ -950,15 +964,10 @@ export function getModelSpec(rawModel, timestamp = null) {
     else if (/\bminimal\b/.test(m)) label = `${label} (Minimal)`;
   }
 
-  // Dynamic pricing for Gemini 4 Carbon / Argon (and Orchestrator planner modes):
+  // Dynamic pricing for Gemini 4 Carbon / Argon:
   // Introductory price ($2 / $10 / $0.10) until 2026-11-30 23:59:59 UTC
   // Standard price ($4 / $20 / $0.20) starting 2026-12-01 00:00:00 UTC
-  if (
-    key.startsWith('gemini-4-argon') ||
-    key.startsWith('gemini-4-carbon') ||
-    key === 'gemini-pro-orchestrator' ||
-    key === 'gemini-pro-orchestrator-argon'
-  ) {
+  if (key.startsWith('gemini-4-argon') || key.startsWith('gemini-4-carbon')) {
     const tsMs = timestamp
       ? (typeof timestamp === 'number' ? timestamp : Date.parse(timestamp))
       : Date.now();
@@ -1008,6 +1017,8 @@ export function calculateTurnCost({
   outputTokens = 0,
   thinkingTokens = 0,
   serviceTier = null,
+  planId = null,
+  planType = null,
   disableLongContext = false,
   timestamp = null
 }) {
@@ -1020,7 +1031,32 @@ export function calculateTurnCost({
     totalPromptTokens > spec.longContextThreshold;
 
   const tierNorm = String(serviceTier || '').toLowerCase();
-  const tierMult = tierNorm === 'fast' || tierNorm === 'priority' ? 2.0 : 1.0;
+  const tsMs = timestamp
+    ? (typeof timestamp === 'number' ? timestamp : Date.parse(timestamp))
+    : Date.now();
+  let tierMult = 1.0;
+  let tierTag = null;
+  if (tierNorm === 'ultrafast' || tierNorm === 'ultra_fast') {
+    const isStandardUltrafast = !Number.isNaN(tsMs) && tsMs >= GPT_ULTRAFAST_STANDARD_START_MS;
+    tierMult = isStandardUltrafast ? 6.0 : 3.0;
+    tierTag = 'ultrafast';
+  } else if (tierNorm === 'fast' || tierNorm === 'priority') {
+    const isStandardFast = !Number.isNaN(tsMs) && tsMs >= GPT_BUSINESS_FAST_STANDARD_START_MS;
+    const isBusinessFastPromo =
+      spec.provider === 'OpenAI' &&
+      isGptBusinessPlan(planId, planType) &&
+      !isStandardFast;
+    if (isBusinessFastPromo) {
+      tierMult = 1.0;
+      tierTag = 'fast-promo';
+    } else {
+      tierMult = 2.0;
+      tierTag = 'fast';
+    }
+  } else if (tierNorm === 'flex' || tierNorm === 'batch') {
+    tierMult = 0.5;
+    tierTag = 'batch';
+  }
 
   const inMult = isLongContext ? (spec.longContextInputMultiplier ?? 2.0) : 1.0;
   const outMult = isLongContext ? (spec.longContextOutputMultiplier ?? 1.5) : 1.0;
@@ -1055,7 +1091,120 @@ export function calculateTurnCost({
     modelLabel: spec.label,
     modelFamily: spec.family,
     pricingTier: isLongContext
-      ? (tierMult > 1 ? 'fast-long-context' : 'long-context')
-      : (tierMult > 1 ? 'fast' : (spec.pricingTier || 'standard'))
+      ? (tierTag ? `${tierTag}-long-context` : 'long-context')
+      : (tierTag || spec.pricingTier || 'standard')
   };
+}
+
+export function resolveGptPlanKey(rawPlanType, planDisplayName = null) {
+  const raw = String(rawPlanType || '').trim().toLowerCase();
+  const disp = String(planDisplayName || '').trim().toLowerCase();
+  if (!raw && !disp) return null;
+
+  if (
+    raw === 'self_serve_business_prolite' ||
+    raw === 'business_premium' ||
+    (raw.includes('business') && (raw.includes('prolite') || raw.includes('premium'))) ||
+    disp.includes('business premium')
+  ) {
+    return 'business_premium';
+  }
+  if (
+    raw === 'prolite' ||
+    raw === 'pro_lite' ||
+    raw === 'pro-lite' ||
+    raw === 'pro100' ||
+    raw === 'pro_100' ||
+    disp.includes('pro lite')
+  ) {
+    return 'prolite';
+  }
+  if (raw === 'pro' || raw === 'chatgptproplan') {
+    return 'pro';
+  }
+  if (
+    raw === 'team' ||
+    raw === 'business' ||
+    raw === 'self_serve_business' ||
+    raw === 'business_standard' ||
+    raw === 'chatgptteamplan'
+  ) {
+    return 'team';
+  }
+  if (raw === 'enterprise' || raw === 'edu' || raw === 'education') {
+    return 'enterprise';
+  }
+  if (raw === 'plus' || raw === 'chatgptplusplan') {
+    return 'plus';
+  }
+  if (raw === 'go') {
+    return 'go';
+  }
+  if (raw === 'free' || raw === 'chatgptfreeplan') {
+    return 'free';
+  }
+  if (raw && SUBSCRIPTION_PLANS.gpt[raw]) {
+    return raw;
+  }
+  return null;
+}
+
+export function isGptBusinessPlan(planId = null, planType = null, planDisplayName = null) {
+  const resolved =
+    resolveGptPlanKey(planId, planDisplayName) ||
+    resolveGptPlanKey(planType, planDisplayName);
+  if (resolved === 'business_premium' || resolved === 'team') {
+    return true;
+  }
+  const raw = `${String(planId || '')} ${String(planType || '')} ${String(planDisplayName || '')}`.toLowerCase();
+  return raw.includes('business');
+}
+
+export function getGptPlanMeta(
+  planKey,
+  rawPlanType = null,
+  planDisplayName = null,
+  billingPeriod = null,
+  asOfMs = Date.now()
+) {
+  const catalog = SUBSCRIPTION_PLANS.gpt;
+  const resolved =
+    (planKey && catalog[planKey] ? planKey : null) ||
+    resolveGptPlanKey(planKey, planDisplayName) ||
+    resolveGptPlanKey(rawPlanType, planDisplayName);
+
+  const refMs = typeof asOfMs === 'number' ? asOfMs : Date.parse(asOfMs);
+  const promoNote =
+    isGptBusinessPlan(resolved || planKey, rawPlanType, planDisplayName) &&
+    (Number.isNaN(refMs) || refMs < GPT_BUSINESS_FAST_STANDARD_START_MS)
+      ? '快速模式按普通模式 (1x) 计费（至 2026-12-31）'
+      : null;
+
+  if (resolved && catalog[resolved]) {
+    const base = { ...catalog[resolved] };
+    if (resolved === 'business_premium' && String(billingPeriod || '').toLowerCase() === 'annual') {
+      base.monthlyPriceUsd = 100;
+      base.name = 'ChatGPT Business Premium ($100/月 · 年付)';
+    }
+    if (promoNote) base.promoNote = promoNote;
+    return base;
+  }
+
+  const label = planDisplayName || rawPlanType || planKey;
+  if (label) {
+    const clean = String(label).trim();
+    const meta = {
+      id: String(rawPlanType || planKey || 'custom').trim().toLowerCase(),
+      name: /^chatgpt\s/i.test(clean) ? clean : `ChatGPT ${clean}`,
+      monthlyPriceUsd: 0,
+      fiveHourBudgetUsd: 24.0,
+      sevenDayBudgetUsd: 154.0,
+      fiveHourTurnsSoftCap: 320,
+      hasFiveHourLimit: true
+    };
+    if (promoNote) meta.promoNote = promoNote;
+    return meta;
+  }
+
+  return { ...catalog.plus };
 }

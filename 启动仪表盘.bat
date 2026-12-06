@@ -23,6 +23,12 @@ if %errorlevel% neq 0 (
     )
 )
 
-echo 正在启动全局使用量统计仪表盘 (Claude + Antigravity)...
-"%NODE_CMD%" src/server.mjs --open
-pause
+echo 正在启动全局使用量统计仪表盘 (后台常驻模式)...
+"%NODE_CMD%" src/server.mjs --daemon --open
+if %errorlevel% neq 0 (
+    echo.
+    echo [错误] 仪表盘后台服务启动失败，请检查错误信息。
+    pause
+    exit /b %errorlevel%
+)
+exit /b 0

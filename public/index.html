@@ -191,6 +191,23 @@
       color: var(--text-secondary);
     }
 
+    #scan-status {
+      cursor: pointer;
+      user-select: none;
+      transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
+    }
+    #scan-status:hover {
+      border-color: var(--voxel-border-strong);
+    }
+    #scan-status.is-reconnecting {
+      color: var(--warn-color);
+      border-color: color-mix(in srgb, var(--warn-color) 42%, var(--voxel-border));
+    }
+    #scan-status.is-offline {
+      color: var(--danger-color);
+      border-color: color-mix(in srgb, var(--danger-color) 48%, var(--voxel-border));
+    }
+
     .controls {
       display: flex;
       flex-wrap: wrap;
@@ -857,6 +874,7 @@
     .badge-tp { background-color: var(--tp-soft); color: var(--tp-color); }
     .badge-today { background-color: var(--bg-pod); color: var(--text-secondary); }
     .badge-api { background-color: var(--bg-pod); color: var(--warn-color); border: 1px solid color-mix(in srgb, var(--warn-color) 40%, transparent); }
+    .badge-orch { background-color: color-mix(in srgb, #6366f1 14%, transparent); color: light-dark(#4f46e5, #a5b4fc); }
 
     .roi-pill {
       font-family: var(--font-mono);
@@ -1154,6 +1172,67 @@
       color: var(--agy-color);
       border-color: color-mix(in srgb, var(--agy-color) 45%, transparent);
       background-color: color-mix(in srgb, var(--agy-color) 10%, transparent);
+    }
+    .wb-source-badge.plan-switch {
+      color: var(--gpt-color);
+      border-color: color-mix(in srgb, var(--gpt-color) 45%, transparent);
+      background-color: color-mix(in srgb, var(--gpt-color) 12%, transparent);
+    }
+    .wb-source-badge.plan-tag {
+      color: var(--text-primary);
+      border-color: var(--voxel-border);
+      background-color: var(--bg-pod);
+    }
+    .gpt-plans-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem;
+      margin-block: 0.15rem 0.35rem;
+    }
+    .gpt-plans-strip[hidden] {
+      display: none;
+    }
+    .gpt-plan-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      font-size: 0.62rem;
+      font-weight: 600;
+      padding: 0.14rem 0.45rem;
+      border-radius: 5px;
+      border: 1px solid var(--voxel-border);
+      background-color: var(--bg-pod);
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+      font-family: var(--font-sans);
+    }
+    .gpt-plan-chip:hover {
+      border-color: color-mix(in srgb, var(--gpt-color) 55%, transparent);
+      color: var(--text-primary);
+    }
+    .gpt-plan-chip.is-active {
+      border-color: color-mix(in srgb, var(--gpt-color) 55%, transparent);
+      background-color: color-mix(in srgb, var(--gpt-color) 12%, transparent);
+      color: var(--text-primary);
+    }
+    .gpt-plan-chip.is-selected {
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--gpt-color) 65%, transparent);
+      border-color: var(--gpt-color);
+    }
+    .gpt-plan-chip-dot {
+      inline-size: 6px;
+      block-size: 6px;
+      border-radius: 50%;
+      background-color: var(--text-dim);
+      flex-shrink: 0;
+    }
+    .gpt-plan-chip.is-active .gpt-plan-chip-dot {
+      background-color: var(--gpt-color);
+    }
+    .meter-box.is-unlimited .voxel-bar-track {
+      opacity: 0.45;
     }
     .wb-cost-bar-wrap {
       display: flex;
@@ -1858,7 +1937,8 @@
     .details-modal-grid[data-active-tab="all"] .detail-panel[data-panel="sessions"] {
       grid-column: span 5;
     }
-    .details-modal-grid[data-active-tab="all"] .detail-panel[data-panel="tier-cost"] {
+    .details-modal-grid[data-active-tab="all"] .detail-panel[data-panel="tier-cost"],
+    .details-modal-grid[data-active-tab="all"] .detail-panel[data-panel="orchestrator"] {
       display: none;
     }
 
@@ -1871,14 +1951,16 @@
     .details-modal-grid[data-active-tab="models"] .detail-panel:not([data-panel="models"]),
     .details-modal-grid[data-active-tab="projects"] .detail-panel:not([data-panel="projects"]),
     .details-modal-grid[data-active-tab="sessions"] .detail-panel:not([data-panel="sessions"]),
-    .details-modal-grid[data-active-tab="tier-cost"] .detail-panel:not([data-panel="tier-cost"]) {
+    .details-modal-grid[data-active-tab="tier-cost"] .detail-panel:not([data-panel="tier-cost"]),
+    .details-modal-grid[data-active-tab="orchestrator"] .detail-panel:not([data-panel="orchestrator"]) {
       display: none;
     }
 
     .details-modal-grid[data-active-tab="models"] .detail-panel[data-panel="models"],
     .details-modal-grid[data-active-tab="projects"] .detail-panel[data-panel="projects"],
     .details-modal-grid[data-active-tab="sessions"] .detail-panel[data-panel="sessions"],
-    .details-modal-grid[data-active-tab="tier-cost"] .detail-panel[data-panel="tier-cost"] {
+    .details-modal-grid[data-active-tab="tier-cost"] .detail-panel[data-panel="tier-cost"],
+    .details-modal-grid[data-active-tab="orchestrator"] .detail-panel[data-panel="orchestrator"] {
       grid-column: 1 / -1;
       grid-row: 1 / -1;
     }
@@ -2087,8 +2169,9 @@
       user-select: all;
     }
 
-    /* Tier Cost Tab Panel inside Details Modal */
-    .detail-panel[data-panel="tier-cost"] {
+    /* Tier Cost & Orchestrator Tab Panels inside Details Modal */
+    .detail-panel[data-panel="tier-cost"],
+    .detail-panel[data-panel="orchestrator"] {
       background-color: transparent;
       border: none;
       border-radius: 0;
@@ -2100,6 +2183,83 @@
       overflow-y: auto;
       overflow-x: hidden;
       scrollbar-width: thin;
+    }
+
+    .orch-ratio-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 0.16rem;
+      min-inline-size: 112px;
+    }
+    .orch-ratio-bar {
+      display: flex;
+      inline-size: 100%;
+      block-size: 5px;
+      border-radius: 3px;
+      overflow: hidden;
+      background-color: light-dark(rgba(17, 19, 24, 0.08), rgba(255, 255, 255, 0.08));
+    }
+    .orch-ratio-plan {
+      background-color: var(--agy-color);
+      block-size: 100%;
+    }
+    .orch-ratio-exec {
+      background-color: var(--ok-color);
+      block-size: 100%;
+    }
+    .orch-pair-cell {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.3rem;
+      font-weight: 700;
+    }
+    .orch-sub-line {
+      color: var(--text-secondary);
+      font-size: 0.68rem;
+      font-weight: 500;
+    }
+    .orch-unit {
+      color: var(--text-secondary);
+      font-size: 0.66rem;
+      font-weight: 500;
+      margin-inline-start: 0.1rem;
+    }
+    .orch-combo-row {
+      cursor: pointer;
+      transition: background-color 0.14s ease;
+    }
+    .orch-combo-row:hover td {
+      background-color: light-dark(rgba(64, 152, 255, 0.06), rgba(92, 174, 255, 0.08));
+    }
+    .orch-combo-row.is-selected td {
+      background-color: light-dark(rgba(64, 152, 255, 0.12), rgba(92, 174, 255, 0.16));
+    }
+    .orch-combo-row.is-selected td:first-child {
+      box-shadow: inset 3px 0 0 var(--agy-color);
+    }
+    .orch-filter-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.14rem 0.48rem;
+      border-radius: 999px;
+      border: 1px solid color-mix(in srgb, var(--agy-color) 48%, transparent);
+      background: color-mix(in srgb, var(--agy-color) 14%, transparent);
+      color: var(--agy-color);
+      font-size: 0.68rem;
+      font-weight: 600;
+      cursor: pointer;
+      max-inline-size: 320px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .orch-filter-chip:hover {
+      background: color-mix(in srgb, var(--agy-color) 22%, transparent);
+    }
+    .orch-filter-chip[hidden] {
+      display: none;
     }
 
     .tier-kpi-strip {
@@ -2499,9 +2659,11 @@
             </div>
           </div>
 
+          <div class="gpt-plans-strip" id="gpt-detected-plans-strip" hidden></div>
+
           <div class="pool-subgroup">
             <div class="pool-subgroup-title">
-              <span class="pool-subgroup-name">官方周期配额 (5H &amp; 7D)</span>
+              <span class="pool-subgroup-name" id="gpt-subgroup-name">官方周期配额 (5H &amp; 7D)</span>
               <span class="pool-subgroup-models">GPT-6.2-Astra · 6.2-Sol · 6.1 · Terra · Luna</span>
             </div>
             <div class="quota-bars-grid">
@@ -2557,7 +2719,7 @@
           <div class="pool-subgroup">
             <div class="pool-subgroup-title">
               <span class="pool-subgroup-name">Gemini 原生模型池</span>
-              <span class="pool-subgroup-models">Carbon · Neon · Argon · Hydrogen · Orchestrator · Flash</span>
+              <span class="pool-subgroup-models">Carbon · Neon · Argon · Hydrogen · 3.8 Flash</span>
             </div>
             <div class="quota-bars-grid">
               <div class="meter-box" id="box-agy-gemini-5h" data-quota-pool="agy-gemini-5h">
@@ -2746,6 +2908,9 @@
         <button type="button" class="btn" data-open-detail="tier-cost">
           档位成本 (<span id="dock-tier-models-count">0</span>)
         </button>
+        <button type="button" class="btn" data-open-detail="orchestrator">
+          编排组合 (<span id="dock-orch-count">0</span>)
+        </button>
       </div>
     </footer>
   </main>
@@ -2764,6 +2929,7 @@
           <button type="button" data-detail-tab="projects">📁 工作区消耗排行</button>
           <button type="button" data-detail-tab="sessions">💬 最近活跃会话</button>
           <button type="button" data-detail-tab="tier-cost">📈 档位成本</button>
+          <button type="button" data-detail-tab="orchestrator">🔀 编排组合</button>
         </div>
         <button type="button" class="btn" id="btn-maximize-details" title="最大化 / 还原窗口">🗖</button>
         <button type="button" class="btn" id="btn-close-details" aria-label="关闭明细弹窗">✕</button>
@@ -2990,6 +3156,159 @@
           </article>
         </div>
       </div>
+
+      <div class="detail-panel col-12" data-panel="orchestrator" aria-label="Orchestrator 编排组合统计">
+        <!-- Top 5 Summary KPI Cards -->
+        <section class="tier-kpi-strip" aria-label="Orchestrator 汇总指标">
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-top-label"><span class="dot dot-agy"></span>编排会话 / 轮次</span>
+              <span class="kpi-tag tag-today" id="orch-scope-badge">全部历史</span>
+            </div>
+            <div class="kpi-value-row">
+              <div class="kpi-value" id="orch-kpi-sessions">-- 会话</div>
+              <div class="kpi-value-sub" id="orch-kpi-turns">-- 轮</div>
+            </div>
+            <div class="kpi-sub" id="orch-kpi-ver-sub">新版自选 -- · 旧版固定 --</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-top-label"><span class="dot dot-today"></span>执行委派率</span>
+              <span class="kpi-tag">PLAN → EXEC</span>
+            </div>
+            <div class="kpi-value-row">
+              <div class="kpi-value" id="orch-kpi-offload">--%</div>
+              <div class="kpi-value-sub" id="orch-kpi-role-split">-- / --</div>
+            </div>
+            <div class="kpi-sub" id="orch-kpi-offload-sub">执行轮次占编排总轮次比例</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-top-label"><span class="dot dot-neutral"></span>编排消费 / Token</span>
+              <span class="kpi-tag" id="orch-kpi-share-tag">占 AGY --%</span>
+            </div>
+            <div class="kpi-value-row">
+              <div class="kpi-value" id="orch-kpi-cost">$0.00</div>
+              <div class="kpi-value-sub" id="orch-kpi-tokens">-- tok</div>
+            </div>
+            <div class="kpi-sub" id="orch-kpi-cost-sub">规划 $-- · 执行 $-- · 命中 --%</div>
+          </div>
+
+          <div class="kpi-card" title="反事实单价替换估算：将执行轮次按规划模型单价重算并与实际消费对比；同模型降档因单价一致计为 $0.00">
+            <div class="kpi-top">
+              <span class="kpi-top-label"><span class="dot dot-gpt"></span>估算节省 (vs 纯规划)</span>
+              <span class="kpi-tag" id="orch-kpi-savings-pct">--%</span>
+            </div>
+            <div class="kpi-value-row">
+              <div class="kpi-value" id="orch-kpi-savings">$0.00</div>
+              <div class="kpi-value-sub" id="orch-kpi-baseline">基线 $--</div>
+            </div>
+            <div class="kpi-sub">执行步改用规划模型单价对比估算</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-top">
+              <span class="kpi-top-label"><span class="dot dot-claude"></span>组合与跨池分布</span>
+              <span class="kpi-tag" id="orch-kpi-cross-tag">0 跨池</span>
+            </div>
+            <div class="kpi-value-row">
+              <div class="kpi-value" id="orch-kpi-combos">-- 组合</div>
+              <div class="kpi-value-sub" id="orch-kpi-cross-sessions">-- 跨池会话</div>
+            </div>
+            <div class="kpi-sub" id="orch-kpi-pool-split">Gemini $-- · 第三方 $--</div>
+          </div>
+        </section>
+
+        <div class="tier-workspace">
+          <article class="voxel-panel tier-table-card" id="card-orch-combos" style="flex: 1 0 auto; min-block-size: 240px;">
+            <div class="tier-controls-row">
+              <div class="section-header" style="margin-block-end: 0;">
+                <h3 class="section-title">🔀 规划 → 执行 编排组合明细</h3>
+                <span class="chart-meta-pill" id="orch-combo-summary">--</span>
+              </div>
+              <div class="tier-controls-group">
+                <div class="segmented" id="orch-scope-toggle" role="group" aria-label="编排统计范围">
+                  <button type="button" data-orch-scope="all" class="active">全部历史</button>
+                  <button type="button" data-orch-scope="period">当前周期</button>
+                </div>
+                <div class="segmented" id="orch-ver-toggle" role="group" aria-label="编排版本筛选">
+                  <button type="button" data-orch-ver="all" class="active">全部版本</button>
+                  <button type="button" data-orch-ver="custom">新版自选</button>
+                  <button type="button" data-orch-ver="legacy">旧版固定</button>
+                </div>
+                <div class="segmented" id="orch-sort-toggle" role="group" aria-label="组合排序">
+                  <button type="button" data-orch-sort="totalCost" class="active">总消费 ↓</button>
+                  <button type="button" data-orch-sort="totalTokens">Token ↓</button>
+                  <button type="button" data-orch-sort="sessions">会话数 ↓</button>
+                  <button type="button" data-orch-sort="offload">委派率 ↓</button>
+                  <button type="button" data-orch-sort="savings">节省额 ↓</button>
+                </div>
+              </div>
+            </div>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Orchestrator 编排组合统计表">
+              <table>
+                <caption>Orchestrator 规划与执行模型组合消耗及节省估算表（点击行可筛选下方会话）</caption>
+                <thead>
+                  <tr>
+                    <th>规划 → 执行组合</th>
+                    <th class="num">会话/提问</th>
+                    <th>轮次 (规/执 · 委派率)</th>
+                    <th class="num" title="编排总 Token 与规划/执行拆分，悬停查看输入/缓存/输出明细">Token (规/执)</th>
+                    <th class="num" title="Prompt 缓存命中率 (总命中率 / 规划端·执行端拆分)">命中率 (规/执)</th>
+                    <th class="num" title="规划/执行平均输出速率 (tok/s) 与每轮平均输出含思考 Token">速率 / 每轮输出</th>
+                    <th class="num">规划 / 执行费用</th>
+                    <th class="num">均价 (会话/提问)</th>
+                    <th class="num">总消费</th>
+                    <th class="num" title="对比全程改用规划模型单价的估算节省额；规划与执行单价相同时显示每轮输出增减比例">估算节省</th>
+                  </tr>
+                </thead>
+                <tbody id="orch-combos-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="voxel-panel tier-table-card" id="card-orch-sessions" style="flex: 1 0 220px; min-block-size: 220px;">
+            <div class="tier-controls-row">
+              <div class="section-header" style="margin-block-end: 0;">
+                <h3 class="section-title">🧾 最近编排会话明细</h3>
+                <span class="chart-meta-pill" id="orch-sessions-summary">--</span>
+                <button type="button" class="orch-filter-chip" id="orch-pair-filter-chip" hidden title="点击取消组合筛选"></button>
+              </div>
+              <div class="tier-controls-group">
+                <input
+                  type="search"
+                  id="orch-session-search"
+                  class="search-input"
+                  placeholder="搜索标题 / 工作区 / 组合..."
+                  aria-label="搜索编排会话"
+                  style="min-inline-size: 160px; max-inline-size: 240px; padding: 0.2rem 0.5rem; font-size: 0.72rem;"
+                />
+              </div>
+            </div>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="最近 Orchestrator 会话明细表">
+              <table>
+                <caption>最近 Orchestrator 编排会话记录</caption>
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>任务标题</th>
+                    <th>工作区</th>
+                    <th>规划 → 执行组合</th>
+                    <th>轮次 (规/执 · 委派率)</th>
+                    <th class="num">总 Token</th>
+                    <th class="num" title="Prompt 缓存命中率 (规/执拆分)">命中率</th>
+                    <th class="num">总消费</th>
+                    <th class="num">估算节省</th>
+                  </tr>
+                </thead>
+                <tbody id="orch-sessions-tbody"></tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </div>
     </div>
     <div class="voxel-resize-grip" title="按住并拖动右下角调整弹窗大小">
       <svg viewBox="0 0 10 10">
@@ -3027,10 +3346,17 @@
       <div class="form-row">
         <label for="select-gpt-plan">OpenAI / ChatGPT 订阅套餐档位</label>
         <select id="select-gpt-plan" class="select-input">
+          <option value="auto">✨ 自动识别当前登录套餐 (推荐)</option>
+          <option value="business_premium">ChatGPT Business Premium ($125/月 · 仅7D)</option>
+          <option value="prolite">ChatGPT Pro Lite ($100/月)</option>
           <option value="plus">ChatGPT Plus ($20/月)</option>
-          <option value="team">ChatGPT Team ($30/月)</option>
+          <option value="team">ChatGPT Team / Business ($30/月)</option>
+          <option value="enterprise">ChatGPT Enterprise ($60/月)</option>
           <option value="pro">ChatGPT Pro ($200/月)</option>
+          <option value="go">ChatGPT Go ($8/月)</option>
+          <option value="free">ChatGPT Free ($0/月)</option>
         </select>
+        <div id="gpt-auto-detect-hint" style="grid-column: 1 / -1; font-size: 0.7rem; color: var(--text-secondary); margin-block-start: -0.15rem;"></div>
       </div>
 
       <div style="border-block-start: 2px solid var(--voxel-border); padding-block-start: 0.65rem;">
@@ -3248,15 +3574,10 @@
       </div>
 
       <!-- Action Footer -->
-      <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-block-start: 0.1rem; flex-wrap: wrap;">
-        <button type="button" class="btn" id="btn-revert-quota-reset" style="color: var(--danger-color); border-color: color-mix(in srgb, var(--danger-color) 45%, transparent);" hidden>
-          ↩ 清除旧手动覆盖，恢复官方自动
-        </button>
-        <div style="display: flex; gap: 0.45rem; margin-inline-start: auto; flex-wrap: wrap;">
-          <button type="button" class="btn" id="btn-cancel-quota-reset">关闭</button>
-          <button type="button" class="btn" id="btn-sync-pool-official">🔄 同步当前池</button>
-          <button type="button" class="btn btn-primary" id="btn-sync-all-official">⚡ 立即强制同步全平台官方时间</button>
-        </div>
+      <div style="display: flex; justify-content: flex-end; align-items: center; gap: 0.45rem; margin-block-start: 0.1rem; flex-wrap: wrap;">
+        <button type="button" class="btn" id="btn-cancel-quota-reset">关闭</button>
+        <button type="button" class="btn" id="btn-sync-pool-official">🔄 同步当前池</button>
+        <button type="button" class="btn btn-primary" id="btn-sync-all-official">⚡ 立即强制同步全平台官方时间</button>
       </div>
     </div>
   </dialog>
@@ -3327,6 +3648,8 @@
       if (val >= 10) return '$' + val.toFixed(1);
       return '$' + val.toFixed(2);
     };
+    const fmtBudgetShort = n => (typeof n === 'number' && n > 0 ? `~${fmtUsdShort(n)}` : '待推算');
+    const fmtBudgetExact = n => (typeof n === 'number' && n > 0 ? `~$${n}` : '待推算');
 
     const fmtRelativeTime = iso => {
       if (!iso) return '--';
@@ -3601,7 +3924,7 @@
             </div>
             <div class="tip-row"><span class="tip-label">当前已用比例</span><span class="tip-val" style="color:${color};">${uPct}% (剩余 ${q.fiveHour.remainingPercentage}%)</span></div>
             <div class="tip-ratio-bar"><div style="background-color:${color}; width:${Math.min(100, uPct)}%; height:100%;"></div></div>
-            <div class="tip-row"><span class="tip-label">窗口消耗金额</span><span class="tip-val">${fmtUsd(q.fiveHour.costUsd)} / ~$${q.fiveHourBudgetUsd}</span></div>
+            <div class="tip-row"><span class="tip-label">窗口消耗金额</span><span class="tip-val">${fmtUsd(q.fiveHour.costUsd)} / ${fmtBudgetExact(q.fiveHourBudgetUsd)}</span></div>
             <div class="tip-row"><span class="tip-label">窗口交互统计</span><span class="tip-val">${q.fiveHour.turns} 轮 · ${fmtTokens(q.fiveHour.totalTokens)} Tok</span></div>
             ${renderFiveHourResetRows(q.fiveHour)}
           `;
@@ -3618,7 +3941,7 @@
             <div class="tip-ratio-bar"><div style="background-color:${color}; width:${Math.min(100, uPct)}%; height:100%;"></div></div>
             <div class="tip-row"><span class="tip-label">周限额重置倒计时</span><span class="tip-val">${fmtResetCountdown(q.sevenDay.resetsAt)}</span></div>
             ${renderResetTipRows(q.sevenDay)}
-            <div class="tip-row"><span class="tip-label">周累计消耗金额</span><span class="tip-val">${fmtUsd(q.sevenDay.costUsd)} / ~$${q.sevenDayBudgetUsd}</span></div>
+            <div class="tip-row"><span class="tip-label">周累计消耗金额</span><span class="tip-val">${fmtUsd(q.sevenDay.costUsd)} / ${fmtBudgetExact(q.sevenDayBudgetUsd)}</span></div>
             <div class="tip-row"><span class="tip-label">周累计交互量</span><span class="tip-val">${q.sevenDay.turns} 轮 · ${fmtTokens(q.sevenDay.totalTokens)} Tok</span></div>
             <div class="tip-row tip-total"><span class="tip-label">自动读取来源</span><span class="tip-val" style="color:${q.sevenDay.resetSource === 'official_live' ? 'var(--ok-color)' : 'var(--warn-color)'};">● ${q.sevenDay.resetSourceLabel || q.quotaSourceLabel}</span></div>
           `;
@@ -3633,12 +3956,13 @@
           html = `
             <div class="tip-header">
               <span>🟦 Gemini 原生 5H 窗口</span>
-              <span class="tip-badge badge-agy">Carbon · Neon · Argon · Hydrogen · Orchestrator</span>
+              <span class="tip-badge badge-agy">Carbon · Neon · Argon · Hydrogen · 3.8 Flash</span>
             </div>
             <div class="tip-row"><span class="tip-label">已用百分比</span><span class="tip-val" style="color:${color};">${uPct}% (剩余 ${q.fiveHour.remainingPercentage}%)</span></div>
             <div class="tip-ratio-bar"><div style="background-color:${color}; width:${Math.min(100, uPct)}%; height:100%;"></div></div>
-            <div class="tip-row"><span class="tip-label">等价价值 / 预算</span><span class="tip-val">${fmtUsd(q.fiveHour.costUsd)} / ~$${q.fiveHourBudgetUsd}</span></div>
+            <div class="tip-row"><span class="tip-label">等价价值 / 预算</span><span class="tip-val">${fmtUsd(q.fiveHour.costUsd)} / ${fmtBudgetExact(q.fiveHourBudgetUsd)}</span></div>
             <div class="tip-row"><span class="tip-label">交互总量</span><span class="tip-val">${q.fiveHour.turns} 轮 · ${fmtTokens(q.fiveHour.totalTokens)} Tok</span></div>
+            <div class="tip-row"><span class="tip-label">编排归口</span><span class="tip-val" style="color:var(--text-secondary);">按实际调用模型分池统计</span></div>
             ${extNote5h}
             ${renderFiveHourResetRows(q.fiveHour)}
           `;
@@ -3653,14 +3977,15 @@
           html = `
             <div class="tip-header">
               <span>🟦 Gemini 原生 7D 周限额</span>
-              <span class="tip-badge badge-agy">Carbon · Neon · Argon · Hydrogen · Orchestrator</span>
+              <span class="tip-badge badge-agy">Carbon · Neon · Argon · Hydrogen · 3.8 Flash</span>
             </div>
             <div class="tip-row"><span class="tip-label">已用百分比</span><span class="tip-val" style="color:${color};">${uPct}% (剩余 ${q.sevenDay.remainingPercentage}%)</span></div>
             <div class="tip-ratio-bar"><div style="background-color:${color}; width:${Math.min(100, uPct)}%; height:100%;"></div></div>
             <div class="tip-row"><span class="tip-label">周限额刷新倒计时</span><span class="tip-val">${fmtResetCountdown(q.sevenDay.resetsAt)}</span></div>
             ${renderResetTipRows(q.sevenDay)}
-            <div class="tip-row"><span class="tip-label">周累计价值 / 预算</span><span class="tip-val">${fmtUsd(q.sevenDay.costUsd)} / ~$${q.sevenDayBudgetUsd}</span></div>
+            <div class="tip-row"><span class="tip-label">周累计价值 / 预算</span><span class="tip-val">${fmtUsd(q.sevenDay.costUsd)} / ${fmtBudgetExact(q.sevenDayBudgetUsd)}</span></div>
             <div class="tip-row"><span class="tip-label">周累计交互量</span><span class="tip-val">${q.sevenDay.turns} 轮 · ${fmtTokens(q.sevenDay.totalTokens)} Tok</span></div>
+            <div class="tip-row"><span class="tip-label">编排归口</span><span class="tip-val" style="color:var(--text-secondary);">按实际调用模型分池统计</span></div>
             ${extNote7d}
             <div class="tip-row tip-total"><span class="tip-label">自动读取来源</span><span class="tip-val" style="color:${q.sevenDay.resetSource === 'official_live' ? 'var(--ok-color)' : 'var(--warn-color)'};">● ${q.sevenDay.resetSourceLabel || 'Antigravity LanguageServer 直连'}</span></div>
           `;
@@ -3675,8 +4000,9 @@
             </div>
             <div class="tip-row"><span class="tip-label">已用百分比</span><span class="tip-val" style="color:${color};">${uPct}% (剩余 ${tp.fiveHour.remainingPercentage}%)</span></div>
             <div class="tip-ratio-bar"><div style="background-color:${color}; width:${Math.min(100, uPct)}%; height:100%;"></div></div>
-            <div class="tip-row"><span class="tip-label">等价价值 / 预算</span><span class="tip-val">${fmtUsd(tp.fiveHour.costUsd)} / ~$${tp.fiveHourBudgetUsd}</span></div>
+            <div class="tip-row"><span class="tip-label">等价价值 / 预算</span><span class="tip-val">${fmtUsd(tp.fiveHour.costUsd)} / ${fmtBudgetExact(tp.fiveHourBudgetUsd)}</span></div>
             <div class="tip-row"><span class="tip-label">交互总量</span><span class="tip-val">${tp.fiveHour.turns} 轮 · ${fmtTokens(tp.fiveHour.totalTokens)} Tok</span></div>
+            <div class="tip-row"><span class="tip-label">编排归口</span><span class="tip-val" style="color:var(--text-secondary);">含跨池编排中的 Claude/GPT 轮次</span></div>
             ${renderFiveHourResetRows(tp.fiveHour)}
           `;
         } else if (pool === 'agy-tp-7d' && quotaStatus.antigravity.thirdParty) {
@@ -3692,22 +4018,41 @@
             <div class="tip-ratio-bar"><div style="background-color:${color}; width:${Math.min(100, uPct)}%; height:100%;"></div></div>
             <div class="tip-row"><span class="tip-label">周限额刷新倒计时</span><span class="tip-val">${fmtResetCountdown(tp.sevenDay.resetsAt)}</span></div>
             ${renderResetTipRows(tp.sevenDay)}
-            <div class="tip-row"><span class="tip-label">周累计价值 / 预算</span><span class="tip-val">${fmtUsd(tp.sevenDay.costUsd)} / ~$${tp.sevenDayBudgetUsd}</span></div>
+            <div class="tip-row"><span class="tip-label">周累计价值 / 预算</span><span class="tip-val">${fmtUsd(tp.sevenDay.costUsd)} / ${fmtBudgetExact(tp.sevenDayBudgetUsd)}</span></div>
             <div class="tip-row"><span class="tip-label">周累计交互量</span><span class="tip-val">${tp.sevenDay.turns} 轮 · ${fmtTokens(tp.sevenDay.totalTokens)} Tok</span></div>
+            <div class="tip-row"><span class="tip-label">编排归口</span><span class="tip-val" style="color:var(--text-secondary);">含跨池编排中的 Claude/GPT 轮次</span></div>
             <div class="tip-row tip-total"><span class="tip-label">自动读取来源</span><span class="tip-val" style="color:${tp.sevenDay.resetSource === 'official_live' ? 'var(--ok-color)' : 'var(--warn-color)'};">● ${tp.sevenDay.resetSourceLabel || 'Antigravity 独立配额池直连'}</span></div>
           `;
         } else if (pool === 'gpt-5h' && quotaStatus.gpt) {
           const q = quotaStatus.gpt;
+          const isUnlimited = q.fiveHour?.supported === false;
           const uPct = q.fiveHour.usedPercentage;
-          const color = uPct >= 85 ? 'var(--danger-color)' : uPct >= 65 ? 'var(--warn-color)' : 'var(--gpt-color)';
-          html = `
+          const color = isUnlimited
+            ? 'var(--gpt-color)'
+            : uPct >= 85
+            ? 'var(--danger-color)'
+            : uPct >= 65
+            ? 'var(--warn-color)'
+            : 'var(--gpt-color)';
+          html = isUnlimited
+            ? `
+            <div class="tip-header">
+              <span>🟩 OpenAI / GPT 近 5 小时本地统计</span>
+              <span class="tip-badge badge-gpt">${q.planName}</span>
+            </div>
+            <div class="tip-row"><span class="tip-label">5H 限额状态</span><span class="tip-val" style="color:var(--gpt-color);">无 5H 限制（仅 7D 周额度）</span></div>
+            <div class="tip-row"><span class="tip-label">近 5h 等额 API 价值</span><span class="tip-val">${fmtUsd(q.fiveHour.costUsd)}</span></div>
+            <div class="tip-row"><span class="tip-label">近 5h 交互统计</span><span class="tip-val">${q.fiveHour.turns} 轮 · ${fmtTokens(q.fiveHour.totalTokens)} Tok</span></div>
+            <div class="tip-row tip-total"><span class="tip-label">自动读取来源</span><span class="tip-val" style="color:var(--ok-color);">● ${q.fiveHour.resetSourceLabel || '当前套餐仅 7D 周额度'}</span></div>
+          `
+            : `
             <div class="tip-header">
               <span>🟩 OpenAI / GPT 5小时滚动配额</span>
               <span class="tip-badge badge-gpt">${q.planName}</span>
             </div>
             <div class="tip-row"><span class="tip-label">当前已用比例</span><span class="tip-val" style="color:${color};">${uPct}% (剩余 ${q.fiveHour.remainingPercentage}%)</span></div>
             <div class="tip-ratio-bar"><div style="background-color:${color}; width:${Math.min(100, uPct)}%; height:100%;"></div></div>
-            <div class="tip-row"><span class="tip-label">窗口消耗金额</span><span class="tip-val">${fmtUsd(q.fiveHour.costUsd)} / ~$${q.fiveHourBudgetUsd}</span></div>
+            <div class="tip-row"><span class="tip-label">窗口消耗金额</span><span class="tip-val">${fmtUsd(q.fiveHour.costUsd)} / ${fmtBudgetExact(q.fiveHourBudgetUsd)}</span></div>
             <div class="tip-row"><span class="tip-label">窗口交互统计</span><span class="tip-val">${q.fiveHour.turns} 轮 · ${fmtTokens(q.fiveHour.totalTokens)} Tok</span></div>
             ${renderFiveHourResetRows(q.fiveHour)}
           `;
@@ -3715,6 +4060,13 @@
           const q = quotaStatus.gpt;
           const uPct = q.sevenDay.usedPercentage;
           const color = uPct >= 85 ? 'var(--danger-color)' : uPct >= 65 ? 'var(--warn-color)' : 'var(--gpt-color)';
+          const wsRow = q.workspaceName
+            ? `<div class="tip-row"><span class="tip-label">当前工作区</span><span class="tip-val">${q.workspaceName}</span></div>`
+            : '';
+          const multiPlanRow =
+            Array.isArray(q.detectedPlans) && q.detectedPlans.length > 1
+              ? `<div class="tip-row"><span class="tip-label">已识别套餐</span><span class="tip-val">${q.detectedPlans.map(p => `${p.shortName}${p.isActive ? '(当前)' : ''}`).join(' / ')}</span></div>`
+              : '';
           html = `
             <div class="tip-header">
               <span>🟩 OpenAI / GPT 7天周度滚动配额</span>
@@ -3724,8 +4076,10 @@
             <div class="tip-ratio-bar"><div style="background-color:${color}; width:${Math.min(100, uPct)}%; height:100%;"></div></div>
             <div class="tip-row"><span class="tip-label">周限额重置倒计时</span><span class="tip-val">${fmtResetCountdown(q.sevenDay.resetsAt)}</span></div>
             ${renderResetTipRows(q.sevenDay)}
-            <div class="tip-row"><span class="tip-label">周累计消耗金额</span><span class="tip-val">${fmtUsd(q.sevenDay.costUsd)} / ~$${q.sevenDayBudgetUsd}</span></div>
+            <div class="tip-row"><span class="tip-label">周累计消耗金额</span><span class="tip-val">${fmtUsd(q.sevenDay.costUsd)} / ${fmtBudgetExact(q.sevenDayBudgetUsd)}</span></div>
             <div class="tip-row"><span class="tip-label">周累计交互量</span><span class="tip-val">${q.sevenDay.turns} 轮 · ${fmtTokens(q.sevenDay.totalTokens)} Tok</span></div>
+            ${wsRow}
+            ${multiPlanRow}
             <div class="tip-row tip-total"><span class="tip-label">自动读取来源</span><span class="tip-val" style="color:${q.sevenDay.resetSource === 'official_live' ? 'var(--ok-color)' : 'var(--warn-color)'};">● ${q.sevenDay.resetSourceLabel || q.quotaSourceLabel || 'Codex 周期已对齐'}</span></div>
           `;
         }
@@ -3737,23 +4091,75 @@
 
     let triedAutoUpgradeBackend = false;
     let upgradePollRetries = 0;
+    let snapshotInFlight = false;
+    let snapshotPendingForce = false;
+    let snapshotFailCount = 0;
+    let snapshotRetryTimer = null;
+    let lastSyncOkAt = 0;
+    const RECONNECT_BACKOFF_MS = [1500, 3000, 5000, 10000, 15000];
+
+    function clearSnapshotRetryTimer() {
+      if (snapshotRetryTimer) {
+        clearTimeout(snapshotRetryTimer);
+        snapshotRetryTimer = null;
+      }
+    }
 
     async function fetchSnapshot(force = false) {
       const statusEl = document.getElementById('scan-status');
-      statusEl.textContent = force ? 'SYNCING LIVE...' : 'SYNCING...';
+      if (snapshotInFlight) {
+        if (force) snapshotPendingForce = true;
+        return;
+      }
+      clearSnapshotRetryTimer();
+      snapshotInFlight = true;
+      if (snapshotFailCount === 0) {
+        statusEl.classList.remove('is-reconnecting', 'is-offline');
+        statusEl.textContent = force ? 'SYNCING LIVE...' : 'SYNCING...';
+      } else {
+        statusEl.classList.remove('is-offline');
+        statusEl.classList.add('is-reconnecting');
+        statusEl.textContent = 'RECONNECTING...';
+      }
+
+      const controller = new AbortController();
+      const timeoutMs = force ? 35000 : 25000;
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
       try {
         const forceParam = force ? '&force=1' : '';
-        const res = await fetch(`/api/snapshot?days=${selectedDays}&tz=${encodeURIComponent(selectedTimezone)}${forceParam}`);
-        currentSnapshot = await res.json();
+        const res = await fetch(
+          `/api/snapshot?days=${selectedDays}&tz=${encodeURIComponent(selectedTimezone)}${forceParam}`,
+          { cache: 'no-store', signal: controller.signal }
+        );
+        let data = null;
+        try {
+          data = await res.json();
+        } catch {
+          data = null;
+        }
+        if (!res.ok) {
+          throw new Error((data && data.error) || `HTTP ${res.status}`);
+        }
+        if (!data || typeof data !== 'object' || data.error) {
+          throw new Error((data && data.error) || 'Invalid snapshot payload');
+        }
+
+        currentSnapshot = data;
         if (!currentSnapshot || Number(currentSnapshot.engineVersion || 0) < 10) {
           if (upgradePollRetries < 2) {
             upgradePollRetries += 1;
+            statusEl.classList.remove('is-offline');
+            statusEl.classList.add('is-reconnecting');
             statusEl.textContent = `RECONNECTING (${upgradePollRetries}/2)...`;
-            setTimeout(() => fetchSnapshot(force), 600);
+            snapshotRetryTimer = setTimeout(() => fetchSnapshot(force), 600);
             return;
           }
         }
         upgradePollRetries = 0;
+        snapshotFailCount = 0;
+        lastSyncOkAt = Date.now();
+        statusEl.classList.remove('is-reconnecting', 'is-offline');
         const hourlyTzEl = document.getElementById('hourly-tz-label');
         if (hourlyTzEl) {
           hourlyTzEl.textContent =
@@ -3762,9 +4168,35 @@
         const tStr = fmtTz8HMS(currentSnapshot.generatedAt);
         const tzBadge = selectedTimezone === 'America/New_York' ? 'ET' : 'UTC+8';
         statusEl.textContent = `SYNC ${currentSnapshot.scanDurationMs}ms · ${tStr} (${tzBadge})`;
+        statusEl.title = `上次同步 ${tStr}，点击立即刷新`;
         renderAll();
       } catch (err) {
-        statusEl.textContent = 'ERR: ' + err.message;
+        snapshotFailCount += 1;
+        const idx = Math.min(snapshotFailCount - 1, RECONNECT_BACKOFF_MS.length - 1);
+        const delayMs = RECONNECT_BACKOFF_MS[idx];
+        const errMsg = err?.name === 'AbortError' ? '请求超时' : (err?.message || '连接断开');
+        if (snapshotFailCount === 1) {
+          statusEl.classList.remove('is-offline');
+          statusEl.classList.add('is-reconnecting');
+          statusEl.textContent = 'RECONNECTING...';
+          statusEl.title = `连接瞬断 (${errMsg})，正在自动重连，点击立即重试`;
+        } else {
+          statusEl.classList.remove('is-reconnecting');
+          statusEl.classList.add('is-offline');
+          statusEl.textContent = `OFFLINE · 重试中 (${Math.round(delayMs / 1000)}s)`;
+          statusEl.title = `本地服务断开 (${errMsg})，点击立即重连；若持续离线请检查悬浮球或重新运行 启动仪表盘.bat`;
+        }
+        snapshotRetryTimer = setTimeout(() => {
+          snapshotRetryTimer = null;
+          fetchSnapshot(false);
+        }, delayMs);
+      } finally {
+        clearTimeout(timeoutId);
+        snapshotInFlight = false;
+        if (snapshotPendingForce) {
+          snapshotPendingForce = false;
+          fetchSnapshot(true);
+        }
       }
     }
 
@@ -3862,14 +4294,14 @@
         `已用 ${cq.fiveHour.usedPercentage}% · 剩 ${Math.round(cq.fiveHour.remainingPercentage)}%`;
       renderVoxelBar('claude-5h-bar', cq.fiveHour.usedPercentage, 'var(--claude-color)');
       document.getElementById('claude-5h-detail').textContent =
-        `${cq.fiveHour.turns}轮 · ${fmtTokens(cq.fiveHour.totalTokens)} · ${fmtUsdShort(cq.fiveHour.costUsd)}/~${fmtUsdShort(cq.fiveHourBudgetUsd)}`;
+        `${cq.fiveHour.turns}轮 · ${fmtTokens(cq.fiveHour.totalTokens)} · ${fmtUsdShort(cq.fiveHour.costUsd)}/${fmtBudgetShort(cq.fiveHourBudgetUsd)}`;
       document.getElementById('claude-5h-reset').textContent = fmtResetCountdown(cq.fiveHour.resetsAt);
 
       document.getElementById('claude-7d-pct').textContent =
         `已用 ${cq.sevenDay.usedPercentage}% · 剩 ${Math.round(cq.sevenDay.remainingPercentage)}%`;
       renderVoxelBar('claude-7d-bar', cq.sevenDay.usedPercentage, 'var(--claude-color)');
       document.getElementById('claude-7d-detail').textContent =
-        `${cq.sevenDay.turns}轮 · ${fmtTokens(cq.sevenDay.totalTokens)} · ${fmtUsdShort(cq.sevenDay.costUsd)}/~${fmtUsdShort(cq.sevenDayBudgetUsd)}`;
+        `${cq.sevenDay.turns}轮 · ${fmtTokens(cq.sevenDay.totalTokens)} · ${fmtUsdShort(cq.sevenDay.costUsd)}/${fmtBudgetShort(cq.sevenDayBudgetUsd)}`;
       document.getElementById('claude-30d-summary').textContent = fmtResetCountdown(cq.sevenDay.resetsAt);
       renderResetModeBadge('claude-7d-reset-badge', cq.sevenDay.resetInfo);
 
@@ -3888,7 +4320,7 @@
         `已用 ${aq.fiveHour.usedPercentage}% · 剩 ${agy5hRem}%`;
       renderVoxelBar('agy-5h-bar', aq.fiveHour.usedPercentage, 'var(--agy-color)');
       document.getElementById('agy-5h-detail').textContent =
-        `${aq.fiveHour.turns}轮 · ${fmtTokens(aq.fiveHour.totalTokens)} · ${fmtUsdShort(aq.fiveHour.costUsd)}/~${fmtUsdShort(aq.fiveHourBudgetUsd)}`;
+        `${aq.fiveHour.turns}轮 · ${fmtTokens(aq.fiveHour.totalTokens)} · ${fmtUsdShort(aq.fiveHour.costUsd)}/${fmtBudgetShort(aq.fiveHourBudgetUsd)}`;
       document.getElementById('agy-5h-reset').textContent = fmtResetCountdown(aq.fiveHour.resetsAt);
 
       const agy7dRem = aq.sevenDay.nativeRemainingPct ?? Math.round(aq.sevenDay.remainingPercentage);
@@ -3896,7 +4328,7 @@
         `已用 ${aq.sevenDay.usedPercentage}% · 剩 ${agy7dRem}%`;
       renderVoxelBar('agy-7d-bar', aq.sevenDay.usedPercentage, 'var(--agy-color)');
       document.getElementById('agy-7d-detail').textContent =
-        `${aq.sevenDay.turns}轮 · ${fmtTokens(aq.sevenDay.totalTokens)} · ${fmtUsdShort(aq.sevenDay.costUsd)}/~${fmtUsdShort(aq.sevenDayBudgetUsd)}`;
+        `${aq.sevenDay.turns}轮 · ${fmtTokens(aq.sevenDay.totalTokens)} · ${fmtUsdShort(aq.sevenDay.costUsd)}/${fmtBudgetShort(aq.sevenDayBudgetUsd)}`;
       document.getElementById('agy-30d-summary').textContent = fmtResetCountdown(aq.sevenDay.resetsAt);
       renderResetModeBadge('agy-gemini-7d-reset-badge', aq.sevenDay.resetInfo);
 
@@ -3907,7 +4339,7 @@
           `已用 ${tp.fiveHour.usedPercentage}% · 剩 ${tp5hRem}%`;
         renderVoxelBar('agy-tp-5h-bar', tp.fiveHour.usedPercentage, 'var(--tp-color)');
         document.getElementById('agy-tp-5h-detail').textContent =
-          `${tp.fiveHour.turns}轮 · ${fmtTokens(tp.fiveHour.totalTokens)} · ${fmtUsd(tp.fiveHour.costUsd)}/~${fmtUsdShort(tp.fiveHourBudgetUsd)}`;
+          `${tp.fiveHour.turns}轮 · ${fmtTokens(tp.fiveHour.totalTokens)} · ${fmtUsd(tp.fiveHour.costUsd)}/${fmtBudgetShort(tp.fiveHourBudgetUsd)}`;
         document.getElementById('agy-tp-5h-reset').textContent = fmtResetCountdown(tp.fiveHour.resetsAt);
 
         const tp7dRem = tp.sevenDay.nativeRemainingPct ?? Math.round(tp.sevenDay.remainingPercentage);
@@ -3915,7 +4347,7 @@
           `已用 ${tp.sevenDay.usedPercentage}% · 剩 ${tp7dRem}%`;
         renderVoxelBar('agy-tp-7d-bar', tp.sevenDay.usedPercentage, 'var(--tp-color)');
         document.getElementById('agy-tp-7d-detail').textContent =
-          `${tp.sevenDay.turns}轮 · ${fmtTokens(tp.sevenDay.totalTokens)} · ${fmtUsd(tp.sevenDay.costUsd)}/~${fmtUsdShort(tp.sevenDayBudgetUsd)}`;
+          `${tp.sevenDay.turns}轮 · ${fmtTokens(tp.sevenDay.totalTokens)} · ${fmtUsd(tp.sevenDay.costUsd)}/${fmtBudgetShort(tp.sevenDayBudgetUsd)}`;
         document.getElementById('agy-tp-7d-reset').textContent = fmtResetCountdown(tp.sevenDay.resetsAt);
         renderResetModeBadge('agy-tp-7d-reset-badge', tp.sevenDay.resetInfo);
         const tp30dEl = document.getElementById('tp-30d-inline');
@@ -3927,30 +4359,167 @@
       // 1.5 OpenAI Codex / GPT Quota Console
       const gq = quotaStatus.gpt;
       if (gq) {
-        document.getElementById('gpt-plan-badge').textContent = gq.planName.replace('ChatGPT ', '');
-        document.getElementById('gpt-30d-inline').textContent =
-          `30d: ${fmtUsdShort(gq.thirtyDay.costUsd)} (${gq.thirtyDay.turns.toLocaleString()}轮 · ${fmtTokens(gq.thirtyDay.totalTokens)})`;
-        document.getElementById('gpt-roi-badge').textContent =
-          `回本 ${gq.thirtyDay.roiMultiplier}x`;
+        const detectedPlans = Array.isArray(gq.detectedPlans) ? gq.detectedPlans : [];
+        if (window.__selectedGptPlanKey && !detectedPlans.some(p => p.profileKey === window.__selectedGptPlanKey)) {
+          window.__selectedGptPlanKey = null;
+        }
+        const previewPlan =
+          window.__selectedGptPlanKey
+            ? detectedPlans.find(p => p.profileKey === window.__selectedGptPlanKey && !p.isActive) || null
+            : null;
 
-        document.getElementById('gpt-5h-pct').textContent =
-          `已用 ${gq.fiveHour.usedPercentage}% · 剩 ${Math.round(gq.fiveHour.remainingPercentage)}%`;
-        renderVoxelBar('gpt-5h-bar', gq.fiveHour.usedPercentage, 'var(--gpt-color)');
-        document.getElementById('gpt-5h-detail').textContent =
-          `${gq.fiveHour.turns}轮 · ${fmtTokens(gq.fiveHour.totalTokens)} · ${fmtUsdShort(gq.fiveHour.costUsd)}/~${fmtUsdShort(gq.fiveHourBudgetUsd)}`;
-        document.getElementById('gpt-5h-reset').textContent = fmtResetCountdown(gq.fiveHour.resetsAt);
+        const planBadgeEl = document.getElementById('gpt-plan-badge');
+        const activePlanBadgeText =
+          gq.planId === 'business_premium'
+            ? `Biz Premium $${gq.monthlyPriceUsd}`
+            : gq.planName.replace(/^ChatGPT\s+/i, '');
+        planBadgeEl.textContent = previewPlan
+          ? `${previewPlan.shortName} (历史)`
+          : activePlanBadgeText;
+        planBadgeEl.title = [
+          gq.planName,
+          gq.rawPlanType ? `plan_type: ${gq.rawPlanType}` : '',
+          gq.workspaceName ? `工作区: ${gq.workspaceName}` : '',
+          gq.accountEmail ? `账号: ${gq.accountEmail}` : '',
+          gq.isAutoDetectedPlan ? '自动识别中' : '手动锁定档位',
+          gq.promoNote || ''
+        ]
+          .filter(Boolean)
+          .join(' · ');
 
-        document.getElementById('gpt-7d-pct').textContent =
-          `已用 ${gq.sevenDay.usedPercentage}% · 剩 ${Math.round(gq.sevenDay.remainingPercentage)}%`;
-        renderVoxelBar('gpt-7d-bar', gq.sevenDay.usedPercentage, 'var(--gpt-color)');
-        document.getElementById('gpt-7d-detail').textContent =
-          `${gq.sevenDay.turns}轮 · ${fmtTokens(gq.sevenDay.totalTokens)} · ${fmtUsdShort(gq.sevenDay.costUsd)}/~${fmtUsdShort(gq.sevenDayBudgetUsd)}`;
-        document.getElementById('gpt-30d-summary').textContent = fmtResetCountdown(gq.sevenDay.resetsAt);
-        renderResetModeBadge('gpt-7d-reset-badge', gq.sevenDay.resetInfo);
+        const stripEl = document.getElementById('gpt-detected-plans-strip');
+        if (stripEl) {
+          if (detectedPlans.length > 1) {
+            stripEl.hidden = false;
+            stripEl.innerHTML = detectedPlans
+              .map(p => {
+                const isSel = previewPlan ? previewPlan.profileKey === p.profileKey : p.isActive;
+                const pctText =
+                  p.sevenDay && typeof p.sevenDay.remainingPercentage === 'number'
+                    ? `7D 剩 ${Math.round(p.sevenDay.remainingPercentage)}%`
+                    : p.thirtyDayCostUsd > 0
+                    ? `30d ${fmtUsdShort(p.thirtyDayCostUsd)}`
+                    : '已记录';
+                const roleTag = p.isActive ? '当前' : '切换/历史';
+                const tipText = `${p.planName}${p.workspaceName ? ' · ' + p.workspaceName : ''} | 30天 ${fmtUsd(p.thirtyDayCostUsd)} (${p.thirtyDayTurns}轮) | 点击${p.isActive ? '返回当前实时配额' : '预览该套餐快照'}`;
+                return `<button type="button" class="gpt-plan-chip${p.isActive ? ' is-active' : ''}${isSel ? ' is-selected' : ''}" data-gpt-plan-key="${p.profileKey}" title="${tipText}"><span class="gpt-plan-chip-dot"></span><span>${p.shortName}</span><span style="opacity:0.75;">${roleTag} · ${pctText}</span></button>`;
+              })
+              .join('');
+            stripEl.querySelectorAll('.gpt-plan-chip').forEach(btn => {
+              btn.addEventListener('click', () => {
+                const k = btn.dataset.gptPlanKey;
+                const clicked = detectedPlans.find(p => p.profileKey === k);
+                window.__selectedGptPlanKey = clicked && !clicked.isActive ? k : null;
+                renderQuotaCards();
+              });
+            });
+          } else {
+            stripEl.hidden = true;
+            stripEl.innerHTML = '';
+          }
+        }
+
+        const subgroupNameEl = document.getElementById('gpt-subgroup-name');
+        const box5hEl = document.getElementById('box-gpt-5h');
+        const pct5hEl = document.getElementById('gpt-5h-pct');
+        const detail5hEl = document.getElementById('gpt-5h-detail');
+        const reset5hEl = document.getElementById('gpt-5h-reset');
+
+        if (previewPlan) {
+          document.getElementById('gpt-30d-inline').textContent =
+            `30d: ${fmtUsdShort(previewPlan.thirtyDayCostUsd)} (${previewPlan.thirtyDayTurns.toLocaleString()}轮 · ${fmtTokens(previewPlan.thirtyDayTokens || 0)})`;
+          const prevRoi =
+            previewPlan.monthlyPriceUsd > 0
+              ? Number((previewPlan.thirtyDayCostUsd / previewPlan.monthlyPriceUsd).toFixed(2))
+              : 0;
+          document.getElementById('gpt-roi-badge').textContent = `回本 ${prevRoi}x`;
+          if (subgroupNameEl) {
+            subgroupNameEl.textContent = `历史/非当前套餐快照 (${previewPlan.shortName} · 点当前标签返回实时)`;
+          }
+          const p5 = previewPlan.fiveHour;
+          if (previewPlan.hasFiveHourLimit === false) {
+            box5hEl?.classList.add('is-unlimited');
+            pct5hEl.textContent = '无 5H 限制';
+            renderVoxelBar('gpt-5h-bar', 0, 'var(--gpt-color)');
+            detail5hEl.textContent = '该套餐仅 7D 周额度';
+            reset5hEl.textContent = '仅 7D 限额';
+          } else {
+            box5hEl?.classList.remove('is-unlimited');
+            const p5Used = p5?.usedPercentage ?? 0;
+            const p5Rem = p5?.remainingPercentage ?? Math.max(0, 100 - p5Used);
+            pct5hEl.textContent = p5 ? `已用 ${p5Used}% · 剩 ${Math.round(p5Rem)}%` : '暂无 5H 快照';
+            renderVoxelBar('gpt-5h-bar', p5Used, 'var(--gpt-color)');
+            detail5hEl.textContent = `实测预算 ${fmtBudgetExact(previewPlan.fiveHourBudgetUsd)}`;
+            reset5hEl.textContent = p5?.resetsAt ? fmtResetCountdown(p5.resetsAt) : '非当前登录';
+          }
+          const p7 = previewPlan.sevenDay;
+          const p7Used = p7?.usedPercentage ?? 0;
+          const p7Rem = p7?.remainingPercentage ?? Math.max(0, 100 - p7Used);
+          document.getElementById('gpt-7d-pct').textContent = p7
+            ? `已用 ${p7Used}% · 剩 ${Math.round(p7Rem)}%`
+            : '暂无 7D 快照';
+          renderVoxelBar('gpt-7d-bar', p7Used, 'var(--gpt-color)');
+          document.getElementById('gpt-7d-detail').textContent =
+            `30d ${fmtUsdShort(previewPlan.thirtyDayCostUsd)} · 实测周预算 ${fmtBudgetExact(previewPlan.sevenDayBudgetUsd)}`;
+          document.getElementById('gpt-30d-summary').textContent = p7?.resetsAt
+            ? fmtResetCountdown(p7.resetsAt)
+            : '历史快照';
+          renderResetModeBadge('gpt-7d-reset-badge', null);
+        } else {
+          document.getElementById('gpt-30d-inline').textContent =
+            `30d: ${fmtUsdShort(gq.thirtyDay.costUsd)} (${gq.thirtyDay.turns.toLocaleString()}轮 · ${fmtTokens(gq.thirtyDay.totalTokens)})`;
+          document.getElementById('gpt-roi-badge').textContent =
+            `回本 ${gq.thirtyDay.roiMultiplier}x`;
+          document.getElementById('gpt-roi-badge').title =
+            detectedPlans.length > 1 && gq.combinedMonthlyPriceUsd > gq.monthlyPriceUsd
+              ? `按当前套餐 ($${gq.monthlyPriceUsd}/月) 回本 ${gq.thirtyDay.roiMultiplier}x；按近30天全部套餐合计 ($${gq.combinedMonthlyPriceUsd}/月) 回本 ${gq.thirtyDay.combinedRoiMultiplier}x`
+              : `30天等额 API 价值 / 月费 ($${gq.monthlyPriceUsd}/月)`;
+
+          const has5h = gq.fiveHour?.supported !== false;
+          if (subgroupNameEl) {
+            subgroupNameEl.textContent = has5h
+              ? '官方周期配额 (5H & 7D)'
+              : '官方周期配额 (仅 7D 周限额 · 无 5H 限制)';
+          }
+          if (!has5h) {
+            box5hEl?.classList.add('is-unlimited');
+            pct5hEl.textContent = '无 5H 限制';
+            renderVoxelBar('gpt-5h-bar', 0, 'var(--gpt-color)');
+            detail5hEl.textContent =
+              `${gq.fiveHour.turns}轮 · ${fmtTokens(gq.fiveHour.totalTokens)} · ${fmtUsdShort(gq.fiveHour.costUsd)}`;
+            reset5hEl.textContent = '仅 7D';
+          } else {
+            box5hEl?.classList.remove('is-unlimited');
+            pct5hEl.textContent =
+              `已用 ${gq.fiveHour.usedPercentage}% · 剩 ${Math.round(gq.fiveHour.remainingPercentage)}%`;
+            renderVoxelBar('gpt-5h-bar', gq.fiveHour.usedPercentage, 'var(--gpt-color)');
+            detail5hEl.textContent =
+              `${gq.fiveHour.turns}轮 · ${fmtTokens(gq.fiveHour.totalTokens)} · ${fmtUsdShort(gq.fiveHour.costUsd)}/${fmtBudgetShort(gq.fiveHourBudgetUsd)}`;
+            reset5hEl.textContent = fmtResetCountdown(gq.fiveHour.resetsAt);
+          }
+
+          document.getElementById('gpt-7d-pct').textContent =
+            `已用 ${gq.sevenDay.usedPercentage}% · 剩 ${Math.round(gq.sevenDay.remainingPercentage)}%`;
+          renderVoxelBar('gpt-7d-bar', gq.sevenDay.usedPercentage, 'var(--gpt-color)');
+          document.getElementById('gpt-7d-detail').textContent =
+            `${gq.sevenDay.turns}轮 · ${fmtTokens(gq.sevenDay.totalTokens)} · ${fmtUsdShort(gq.sevenDay.costUsd)}/${fmtBudgetShort(gq.sevenDayBudgetUsd)}`;
+          document.getElementById('gpt-30d-summary').textContent = fmtResetCountdown(gq.sevenDay.resetsAt);
+          renderResetModeBadge('gpt-7d-reset-badge', gq.sevenDay.resetInfo);
+        }
 
         const gptPlanSelect = document.getElementById('select-gpt-plan');
         if (gptPlanSelect) {
-          gptPlanSelect.value = gq.planId || currentSnapshot.settings.gptPlan || 'plus';
+          const isAutoSetting =
+            !currentSnapshot.settings.gptPlanManual ||
+            currentSnapshot.settings.gptPlan === 'auto';
+          gptPlanSelect.value = isAutoSetting ? 'auto' : (currentSnapshot.settings.gptPlan || gq.planId || 'plus');
+        }
+        const gptHintEl = document.getElementById('gpt-auto-detect-hint');
+        if (gptHintEl) {
+          const wsPart = gq.workspaceName ? ` · ${gq.workspaceName}` : '';
+          const rawPart = gq.rawPlanType ? ` (${gq.rawPlanType})` : '';
+          const promoPart = gq.promoNote ? ` · ${gq.promoNote}` : '';
+          gptHintEl.textContent = `当前自动识别: ${gq.planName}${rawPart}${wsPart}${promoPart}`;
         }
       }
 
@@ -4760,9 +5329,13 @@
                 ? `最近 ${trendList.length} 轮速率波动: ${trendList.join(' → ')} tok/s`
                 : tpsTitle;
               const sparklineHtml = renderTpsSparkline(trendList, m.avgTps);
+              const orchModelNote =
+                (m.orchPlannerTurns || 0) + (m.orchExecutorTurns || 0) > 0
+                  ? ` | 含编排 规划 ${m.orchPlannerTurns || 0}轮 / 执行 ${m.orchExecutorTurns || 0}轮`
+                  : '';
               return `
         <tr>
-          <td style="font-weight: 700;" class="truncate-cell" title="${m.model}${m.isExternalApi ? ' (Vertex AI / External API)' : ''}">${m.model}</td>
+          <td style="font-weight: 700;" class="truncate-cell" title="${m.model}${m.isExternalApi ? ' (Vertex AI / External API)' : ''}${orchModelNote}">${m.model}</td>
           <td>
             <span class="badge ${m.platform === 'claude' ? 'badge-claude' : m.platform === 'gpt' ? 'badge-gpt' : 'badge-agy'}">
               ${m.platform === 'claude' ? 'Claude' : m.platform === 'gpt' ? 'GPT' : 'AGY'}
@@ -4810,7 +5383,9 @@
         return (
           s.title.toLowerCase().includes(q) ||
           s.projectLabel.toLowerCase().includes(q) ||
-          s.models.some(m => m.toLowerCase().includes(q))
+          s.models.some(m => m.toLowerCase().includes(q)) ||
+          (s.orchestratorPair && s.orchestratorPair.toLowerCase().includes(q)) ||
+          (s.isOrchestrator && ('orchestrator'.includes(q) || 'orch'.includes(q) || '编排'.includes(q)))
         );
       });
 
@@ -4823,6 +5398,12 @@
               ? `平均输出: ${s.avgTps} tok/s | 峰值: ${s.peakTps} tok/s${s.avgThinkingTps > 0 ? ` | 思考速率: ${s.avgThinkingTps} tok/s` : ''}`
               : '暂无有效测速数据';
             const sTpsText = s.avgTps > 0 ? `${s.avgTps}<span style="font-size:0.62rem;color:var(--text-secondary);">/s</span>` : '<span style="color:var(--text-secondary);">--</span>';
+            const orchTip = s.isOrchestrator
+              ? `Orchestrator ${s.orchestratorVersion === 'legacy' ? '旧版固定' : '新版自选'}: ${s.orchestratorPair || ''} | 规划 ${s.orchestratorPlannerTurns || 0}轮 / 执行 ${s.orchestratorExecutorTurns || 0}轮 (委派率 ${s.orchestratorOffloadPct || 0}%)`
+              : '';
+            const orchBadgeHtml = s.isOrchestrator
+              ? ` <span class="badge badge-orch" title="${orchTip.replace(/"/g, '&quot;')}">ORCH</span>${s.orchestratorCrossPool ? ' <span class="badge badge-tp" title="跨配额池编排 (Gemini + Claude/GPT)">跨池</span>' : ''}`
+              : '';
             return `
         <tr>
           <td style="color: var(--text-secondary);" title="${fmtTz8Full(s.lastTimestamp)}">
@@ -4831,7 +5412,7 @@
           <td>
             <span class="badge ${s.platform === 'claude' ? 'badge-claude' : s.platform === 'gpt' ? 'badge-gpt' : 'badge-agy'}">
               ${s.surface.replace('Claude ', 'C-').replace('Antigravity ', 'AGY-').replace('Codex Desktop', 'Codex')}
-            </span>${s.billingMode === 'external_api' ? ' <span class="badge badge-api" title="Vertex AI / 独立网关 API（不计入订阅配额）">API</span>' : s.billingMode === 'mixed' ? ' <span class="badge badge-api" title="含 Vertex AI / 独立网关 API 轮次（仅订阅轮次计入配额）">MIX</span>' : ''}
+            </span>${orchBadgeHtml}${s.billingMode === 'external_api' ? ' <span class="badge badge-api" title="Vertex AI / 独立网关 API（不计入订阅配额）">API</span>' : s.billingMode === 'mixed' ? ' <span class="badge badge-api" title="含 Vertex AI / 独立网关 API 轮次（仅订阅轮次计入配额）">MIX</span>' : ''}
           </td>
           <td class="truncate-cell" style="font-weight: 700;" title="${s.title.replace(/"/g, '&quot;')}">
             ${s.isSubagent ? '↳ ' : ''}${s.title}
@@ -4855,8 +5436,11 @@
       ).length;
       const dockTierEl = document.getElementById('dock-tier-models-count');
       if (dockTierEl) dockTierEl.textContent = tierModelsCount;
+      const orchCombosCount = (currentSnapshot.orchestratorStats?.period?.combos || []).length;
+      const dockOrchEl = document.getElementById('dock-orch-count');
+      if (dockOrchEl) dockOrchEl.textContent = orchCombosCount;
       const summaryBadgeEl = document.getElementById('details-summary-badge');
-      if (summaryBadgeEl) summaryBadgeEl.textContent = `${models.length}/${projects.length}/${sessions.length}/${tierModelsCount}`;
+      if (summaryBadgeEl) summaryBadgeEl.textContent = `${models.length}/${projects.length}/${sessions.length}/${tierModelsCount}/${orchCombosCount}`;
     }
 
     function renderWeeklyBreakdownModal() {
@@ -4891,8 +5475,8 @@
         monthlyPriceUsd = gq?.monthlyPriceUsd || 0;
         colorVar = 'var(--gpt-color)';
         sevenDayObj = gq?.sevenDay;
-        fiveHourBudget = gq?.fiveHourBudgetUsd || 45;
-        sevenDayBudget = gq?.sevenDayBudgetUsd || 315;
+        fiveHourBudget = gq?.fiveHourBudgetUsd ?? null;
+        sevenDayBudget = gq?.sevenDayBudgetUsd ?? null;
         sourceNote = gq?.quotaSourceLabel || 'OpenAI Codex 周周期对齐';
       } else if (poolKey === 'agy-gemini') {
         const aq = quotaStatus.antigravity;
@@ -4901,9 +5485,9 @@
         monthlyPriceUsd = aq.monthlyPriceUsd || 0;
         colorVar = 'var(--agy-color)';
         sevenDayObj = aq.sevenDay;
-        fiveHourBudget = aq.fiveHourBudgetUsd;
-        sevenDayBudget = aq.sevenDayBudgetUsd;
-        sourceNote = 'Carbon · Neon · Argon · Hydrogen · Orchestrator · 3.8 Flash 原生池';
+        fiveHourBudget = aq.fiveHourBudgetUsd ?? null;
+        sevenDayBudget = aq.sevenDayBudgetUsd ?? null;
+        sourceNote = 'Carbon · Neon · Argon · Hydrogen · 3.8 Flash 原生池（含编排中 Gemini 轮次）';
       } else if (poolKey === 'agy-tp') {
         const aq = quotaStatus.antigravity;
         const tp = aq.thirdParty;
@@ -4912,9 +5496,9 @@
         monthlyPriceUsd = aq.monthlyPriceUsd || 0;
         colorVar = 'var(--tp-color)';
         sevenDayObj = tp?.sevenDay;
-        fiveHourBudget = tp?.fiveHourBudgetUsd || 15.6;
-        sevenDayBudget = tp?.sevenDayBudgetUsd || 31.1;
-        sourceNote = tp?.modelsLabel || 'Claude Opus/Sonnet · GPT';
+        fiveHourBudget = tp?.fiveHourBudgetUsd ?? null;
+        sevenDayBudget = tp?.sevenDayBudgetUsd ?? null;
+        sourceNote = `${tp?.modelsLabel || 'Claude Opus/Sonnet · GPT'}（含跨池编排中第三方轮次）`;
       }
 
       const bd = sevenDayObj?.dailyBreakdown;
@@ -5012,7 +5596,7 @@
         document.getElementById('wb-kpi4-tag').textContent = '$/周';
         document.getElementById('wb-total-cost').textContent = fmtUsd(wh?.avgCostUsd || 0);
         document.getElementById('wb-budget-info').textContent =
-          `单期最高 ${fmtUsd(wh?.maxCostUsd || 0)} · 参考周预算 ~$${sevenDayBudget}`;
+          `单期最高 ${fmtUsd(wh?.maxCostUsd || 0)} · 当前推算周预算 ${fmtBudgetExact(sevenDayBudget)}`;
 
         document.getElementById('wb-kpi5-label').textContent = '往期时间跨度';
         document.getElementById('wb-reset-countdown').textContent = `${wh?.totalFiveHourWindows || 0} 个5h`;
@@ -5042,8 +5626,13 @@
             const srcBadge = c.isOfficialQuota
               ? `<span class="wb-source-badge official" title="${c.quotaSourceLabel}">官方记录</span>`
               : `<span class="wb-source-badge estimated" title="${c.quotaSourceLabel}：按当前参考周预算 $${c.budgetUsd} 估算">估算</span>`;
+            const planBadge = c.shortPlanName || c.planId
+              ? `<span class="wb-source-badge plan-tag" title="该周期所属套餐: ${c.planName || c.shortPlanName || c.planId}">${c.shortPlanName || c.planId}</span>`
+              : '';
             const resetModeBadge =
-              c.resetMode === 'in_cycle'
+              c.resetMode === 'plan_switch'
+                ? `<span class="wb-source-badge plan-switch" title="检测到 GPT 套餐/账号切换，已自动归档该套餐周期">套餐切换归档</span>`
+                : c.resetMode === 'in_cycle'
                 ? `<span class="wb-source-badge in-cycle" title="周内重置前段 · 原定自然重置时间: ${fmtShortDT(c.naturalResetsAt)}">周内重置前段</span>`
                 : c.resetMode === 'recalculate'
                 ? `<span class="wb-source-badge recalc" title="完全重置截断前段 · 重置后已重新计算自然重置时间">重算自然重置</span>`
@@ -5058,9 +5647,10 @@
                 : c.usedPercentage > 100
                 ? `超当前参考周预算 (${c.budgetRatioPct}%)`
                 : `按周预算 ~$${c.budgetUsd} 估算`;
+            const cycleMonthlyPrice = c.planMonthlyPriceUsd !== undefined ? c.planMonthlyPriceUsd : monthlyPriceUsd;
             const roiSub =
-              monthlyPriceUsd > 0
-                ? `占周预算 ${c.budgetRatioPct}% · 约套餐 ${(c.costUsd / monthlyPriceUsd).toFixed(1)}×`
+              cycleMonthlyPrice > 0
+                ? `占周预算 ${c.budgetRatioPct}% · 约套餐 ${(c.costUsd / cycleMonthlyPrice).toFixed(1)}×`
                 : `占周预算 ${c.budgetRatioPct}%`;
 
             return `
@@ -5068,7 +5658,7 @@
                 <td style="font-weight:700;">
                   <div>
                     <span>上 ${c.index} 周期</span>
-                    ${srcBadge}${resetModeBadge}
+                    ${planBadge}${srcBadge}${resetModeBadge}
                     <span style="font-size:0.63rem;color:var(--text-dim);font-weight:600;margin-inline-start:0.25rem;">(${c.durationDays}天)</span>
                   </div>
                   <div style="font-family:var(--font-mono);font-size:0.65rem;color:var(--text-secondary);font-weight:500;margin-block-start:0.12rem;">
@@ -5149,8 +5739,9 @@
       }
 
       document.getElementById('wb-kpi1-label').textContent = '本周已用周额度';
-      document.getElementById('wb-kpi2-label').textContent = '本周使用 5h 窗口';
-      document.getElementById('wb-kpi2-tag').textContent = '⏱️ 5H';
+      const isGptNo5h = poolKey === 'gpt' && quotaStatus.gpt?.hasFiveHourLimit === false;
+      document.getElementById('wb-kpi2-label').textContent = isGptNo5h ? '本周活跃 5h 时段' : '本周使用 5h 窗口';
+      document.getElementById('wb-kpi2-tag').textContent = isGptNo5h ? '无 5H 限额' : '⏱️ 5H';
       document.getElementById('wb-kpi3-label').textContent = '日均消耗周额度';
       document.getElementById('wb-kpi4-label').textContent = '本周累计等价价值';
       document.getElementById('wb-kpi4-tag').textContent = 'USD';
@@ -5179,7 +5770,11 @@
 
       document.getElementById('wb-total-cost').textContent = fmtUsd(sevenDayObj.costUsd);
       document.getElementById('wb-budget-info').textContent =
-        `周预算 ~$${sevenDayBudget} (≈${bd.fiveHourToWeeklyRatio}个 5h 满额)`;
+        sevenDayBudget > 0
+          ? bd.fiveHourToWeeklyRatio
+            ? `推算周预算 ~$${sevenDayBudget} (≈${bd.fiveHourToWeeklyRatio}个 5h 满额)`
+            : `实时推算周预算 ~$${sevenDayBudget}`
+          : '周预算待官方 >0% 后自动推算';
 
       document.getElementById('wb-reset-countdown').textContent = fmtResetCountdown(bd.resetsAt);
       document.getElementById('wb-cycle-range').textContent =
@@ -5279,6 +5874,7 @@
       renderWeeklyBreakdownModal();
       renderQuotaResetModal();
       renderTierCostPage();
+      renderOrchestratorPage();
     }
 
     // Auto-ResizeObserver for SVG charts & Heatmap
@@ -5724,6 +6320,8 @@
       });
       if (tabKey === 'tier-cost') {
         requestAnimationFrame(() => renderTierCostPage());
+      } else if (tabKey === 'orchestrator') {
+        requestAnimationFrame(() => renderOrchestratorPage());
       }
     }
 
@@ -5734,6 +6332,8 @@
         if (!detailsDialog.open) detailsDialog.showModal();
         if (tab === 'tier-cost') {
           requestAnimationFrame(() => renderTierCostPage());
+        } else if (tab === 'orchestrator') {
+          requestAnimationFrame(() => renderOrchestratorPage());
         }
       });
     });
@@ -5836,8 +6436,8 @@
           platform: 'claude',
           fiveHour: qs.claude?.fiveHour,
           sevenDay: qs.claude?.sevenDay,
-          budget5h: qs.claude?.fiveHourBudgetUsd || 34,
-          budget7d: qs.claude?.sevenDayBudgetUsd || 470,
+          budget5h: qs.claude?.fiveHourBudgetUsd ?? null,
+          budget7d: qs.claude?.sevenDayBudgetUsd ?? null,
           diag: qs.claude?.syncDiagnostic || diags.claude || null
         };
       }
@@ -5847,8 +6447,8 @@
           platform: 'gpt',
           fiveHour: qs.gpt?.fiveHour,
           sevenDay: qs.gpt?.sevenDay,
-          budget5h: qs.gpt?.fiveHourBudgetUsd || 26.5,
-          budget7d: qs.gpt?.sevenDayBudgetUsd || 99.4,
+          budget5h: qs.gpt?.fiveHourBudgetUsd ?? null,
+          budget7d: qs.gpt?.sevenDayBudgetUsd ?? null,
           diag: qs.gpt?.syncDiagnostic || diags.gpt || null
         };
       }
@@ -5858,8 +6458,8 @@
           platform: 'antigravity',
           fiveHour: qs.antigravity?.fiveHour,
           sevenDay: qs.antigravity?.sevenDay,
-          budget5h: qs.antigravity?.fiveHourBudgetUsd || 81.6,
-          budget7d: qs.antigravity?.sevenDayBudgetUsd || 385,
+          budget5h: qs.antigravity?.fiveHourBudgetUsd ?? null,
+          budget7d: qs.antigravity?.sevenDayBudgetUsd ?? null,
           diag: qs.antigravity?.syncDiagnostic || diags.antigravity || null
         };
       }
@@ -5869,8 +6469,8 @@
           platform: 'antigravity',
           fiveHour: qs.antigravity?.thirdParty?.fiveHour,
           sevenDay: qs.antigravity?.thirdParty?.sevenDay,
-          budget5h: qs.antigravity?.thirdParty?.fiveHourBudgetUsd || 15.6,
-          budget7d: qs.antigravity?.thirdParty?.sevenDayBudgetUsd || 31.1,
+          budget5h: qs.antigravity?.thirdParty?.fiveHourBudgetUsd ?? null,
+          budget7d: qs.antigravity?.thirdParty?.sevenDayBudgetUsd ?? null,
           diag: qs.antigravity?.syncDiagnostic || diags.antigravity || null
         };
       }
@@ -5929,31 +6529,41 @@
       }
 
       // 5H window card
-      applySourcePill(document.getElementById('qr-5h-src-pill'), fh?.resetSource);
-      document.getElementById('qr-5h-usage').textContent = fh
-        ? `已用 ${fh.usedPercentage}% · 剩 ${fh.remainingPercentage}% (${fmtUsd(fh.costUsd)})`
-        : '--';
-      document.getElementById('qr-5h-start').textContent = fh?.cycleStartAt ? fmtTz8Full(fh.cycleStartAt) : '--';
-      document.getElementById('qr-5h-reset').textContent = fh?.resetsAt ? fmtTz8Full(fh.resetsAt) : '待机（无活跃窗口）';
-      document.getElementById('qr-5h-countdown').textContent = fh?.resetsAt ? fmtResetCountdown(fh.resetsAt) : '待机';
-      document.getElementById('qr-5h-desc').textContent =
-        fh?.officialDescription || fh?.resetSourceLabel || '';
+      const qr5hPill = document.getElementById('qr-5h-src-pill');
+      if (fh?.supported === false) {
+        if (qr5hPill) {
+          qr5hPill.className = 'qr-sync-status-pill live';
+          qr5hPill.textContent = '● 无 5H 限制';
+        }
+        document.getElementById('qr-5h-usage').textContent =
+          `当前套餐无 5H 限额 · 本地近 5h ${fmtUsd(fh.costUsd)} (${fh.turns || 0}轮)`;
+        document.getElementById('qr-5h-start').textContent = fh?.cycleStartAt ? fmtTz8Full(fh.cycleStartAt) : '--';
+        document.getElementById('qr-5h-reset').textContent = '仅按 7D 周额度计费';
+        document.getElementById('qr-5h-countdown').textContent = '不限';
+        document.getElementById('qr-5h-desc').textContent =
+          fh?.resetSourceLabel || '当前套餐无 5H 滚动限制（仅 7D 周额度）';
+      } else {
+        applySourcePill(qr5hPill, fh?.resetSource);
+        document.getElementById('qr-5h-usage').textContent = fh
+          ? `已用 ${fh.usedPercentage}% · 剩 ${fh.remainingPercentage}% (${fmtUsd(fh.costUsd)})`
+          : '--';
+        document.getElementById('qr-5h-start').textContent = fh?.cycleStartAt ? fmtTz8Full(fh.cycleStartAt) : '--';
+        document.getElementById('qr-5h-reset').textContent = fh?.resetsAt ? fmtTz8Full(fh.resetsAt) : '待机（无活跃窗口）';
+        document.getElementById('qr-5h-countdown').textContent = fh?.resetsAt ? fmtResetCountdown(fh.resetsAt) : '待机';
+        document.getElementById('qr-5h-desc').textContent =
+          fh?.officialDescription || fh?.resetSourceLabel || '';
+      }
 
       // 7D window card
       applySourcePill(document.getElementById('qr-7d-src-pill'), sd?.resetSource);
       document.getElementById('qr-7d-usage').textContent = sd
-        ? `已用 ${sd.usedPercentage}% · 剩 ${sd.remainingPercentage}% (${fmtUsd(sd.costUsd)} / ~$${poolData.budget7d})`
+        ? `已用 ${sd.usedPercentage}% · 剩 ${sd.remainingPercentage}% (${fmtUsd(sd.costUsd)} / ${fmtBudgetExact(poolData.budget7d)})`
         : '--';
       document.getElementById('qr-7d-start').textContent = sd?.cycleStartAt ? fmtTz8Full(sd.cycleStartAt) : '--';
       document.getElementById('qr-7d-reset').textContent = sd?.resetsAt ? fmtTz8Full(sd.resetsAt) : '待机';
       document.getElementById('qr-7d-countdown').textContent = sd?.resetsAt ? fmtResetCountdown(sd.resetsAt) : '待机';
       document.getElementById('qr-7d-desc').textContent =
         sd?.officialDescription || ri?.note || sd?.resetSourceLabel || '';
-
-      const revertBtn = document.getElementById('btn-revert-quota-reset');
-      if (revertBtn) {
-        revertBtn.hidden = !ri?.isManualOverride;
-      }
 
       // Combined auto-detected reset history (5H + 7D)
       const eventsEl = document.getElementById('qr-events-list');
@@ -5964,9 +6574,19 @@
         } else {
           eventsEl.innerHTML = events.slice(0, 10).map(ev => {
             const winTag = ev.window === '5h' ? '5H' : '7D';
-            const badgeCls = ev.mode === 'in_cycle' ? 'in-cycle' : 'recalc';
-            const badgeText = ev.mode === 'in_cycle' ? `${winTag} 回血重置` : `${winTag} 重算重置时间`;
-            const srcText = ev.source === 'manual' ? '旧手动' : '自动识别';
+            const badgeCls =
+              ev.mode === 'plan_switch'
+                ? 'recalc'
+                : ev.mode === 'in_cycle'
+                ? 'in-cycle'
+                : 'recalc';
+            const badgeText =
+              ev.mode === 'plan_switch'
+                ? '套餐切换'
+                : ev.mode === 'in_cycle'
+                ? `${winTag} 回血重置`
+                : `${winTag} 重算重置时间`;
+            const srcText = '自动识别';
             return `
               <div class="qr-event-item">
                 <div style="display:flex;align-items:center;gap:0.35rem;min-inline-size:0;">
@@ -5999,7 +6619,7 @@
         const res = await fetch('/api/quota-sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pool, clearStaleManual: true })
+          body: JSON.stringify({ pool })
         });
         const data = await res.json();
         if (!res.ok || data.error) throw new Error(data.error || '同步失败');
@@ -6043,29 +6663,6 @@
 
     document.getElementById('btn-sync-all-official')?.addEventListener('click', async e => {
       await runOfficialQuotaSync('all', e.currentTarget);
-    });
-
-    document.getElementById('btn-revert-quota-reset')?.addEventListener('click', async () => {
-      const btn = document.getElementById('btn-revert-quota-reset');
-      const oldText = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = '恢复中...';
-      try {
-        const res = await fetch('/api/quota-reset/revert', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pool: selectedResetPool })
-        });
-        const data = await res.json();
-        if (!res.ok || data.error) throw new Error(data.error || '恢复失败');
-        await fetchSnapshot(true);
-        renderQuotaResetModal();
-      } catch (err) {
-        alert('恢复失败: ' + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = oldText;
-      }
     });
 
     document.querySelectorAll('[data-days]').forEach(btn => {
@@ -6153,10 +6750,12 @@
 
     document.getElementById('settings-form').addEventListener('submit', async e => {
       e.preventDefault();
+      const selectedGptPlan = document.getElementById('select-gpt-plan').value;
       const payload = {
         claudePlan: document.getElementById('select-claude-plan').value,
         antigravityPlan: document.getElementById('select-agy-plan').value,
-        gptPlan: document.getElementById('select-gpt-plan').value
+        gptPlan: selectedGptPlan,
+        gptPlanManual: selectedGptPlan !== 'auto'
       };
       await fetch('/api/settings', {
         method: 'POST',
@@ -6260,7 +6859,7 @@
     function getFilteredTierDataset() {
       const scopeRoot = currentSnapshot?.tierCostStats?.[tcScope] || currentSnapshot?.tierCostStats?.all;
       if (!scopeRoot) return null;
-      const unitKey = tcUnit === 'session' ? 'session' : 'prompt';
+      const unitKey = tcUnit === 'turn' ? 'turn' : tcUnit === 'session' ? 'session' : 'prompt';
       const root = scopeRoot[unitKey] || scopeRoot;
       const sessionRoot = scopeRoot.session || root;
       const models = (root.models || []).filter(m => selectedPlatform === 'all' || m.platform === selectedPlatform);
@@ -6281,10 +6880,11 @@
       const avgTurns = bucket.avgTurnsPerTask ?? 0;
       const unitTaskName = tcUnit === 'session' ? '会话' : '提问';
       const subNote = bucket.subagentTasksCount > 0 ? `（含 ${bucket.subagentTasksCount} 子代理）` : '';
+      const orchTag = modelObj.isOrchestratorCombo ? ' · Orchestrator 规划→执行整包' : '';
       const activeVal = getMetricValue(bucket);
       return `
         <div class="tip-header">
-          <span>${modelObj.baseModel} · ${tierLabel}</span>
+          <span>${modelObj.baseModel} · ${tierLabel}${orchTag}</span>
           <span class="tip-badge">${bucket.turnsCount.toLocaleString()} 轮 · ${bucket.tasksCount} ${unitTaskName}</span>
         </div>
         <div class="tip-row">
@@ -6865,6 +7465,7 @@
                 <span style="display:inline-flex;align-items:center;gap:0.42rem;">
                   <span class="dot" style="background-color:${color};inline-size:8px;block-size:8px;"></span>
                   <span>${m.baseModel}</span>
+                  ${m.isOrchestratorCombo ? '<span class="badge badge-orch" title="Orchestrator 规划→执行 整包计价">ORCH</span>' : ''}
                 </span>
               </td>
               <td>${getPlatformBadgeHtml(m.platform, m.hasExternalApi)}</td>
@@ -6997,13 +7598,449 @@
       renderTierCostTable();
     });
 
+    // -------------------------------------------------------------
+    // Orchestrator Combos Tab Renderer & Controls
+    // -------------------------------------------------------------
+    let orchScope = 'all';
+    let orchVerFilter = 'all';
+    let orchSort = 'totalCost';
+    let orchSelectedPair = null;
+    let orchSessionQuery = '';
+
+    function escHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function fmtOrchRate(rate) {
+      return rate !== null && rate !== undefined && Number.isFinite(Number(rate))
+        ? `${Number(rate).toFixed(1)}%`
+        : '--';
+    }
+
+    function buildOrchTokenTooltip(item) {
+      const parts = [
+        `总 Token: ${fmtTokens(item.totalTokens || 0)} (规 ${fmtTokens(item.plannerTokens || 0)} / 执 ${fmtTokens(item.executorTokens || 0)})`,
+        `新输入: ${fmtTokens(item.inputTokens || 0)} | 缓存读: ${fmtTokens(item.cacheReadTokens || 0)}${(item.cacheWriteTokens || 0) > 0 ? ` | 缓存写: ${fmtTokens(item.cacheWriteTokens)}` : ''}`,
+        `输出(含思考): ${fmtTokens(item.outputTokens || 0)}${(item.thinkingTokens || 0) > 0 ? ` (其中思考 ${fmtTokens(item.thinkingTokens)})` : ''}`
+      ];
+      if ((item.avgPlannerOutputPerTurn || 0) > 0 || (item.avgExecutorOutputPerTurn || 0) > 0) {
+        const deltaStr =
+          item.outputPerTurnDeltaPct !== null && item.outputPerTurnDeltaPct !== undefined
+            ? ` (${item.outputPerTurnDeltaPct > 0 ? '+' : ''}${item.outputPerTurnDeltaPct}%)`
+            : '';
+        parts.push(
+          `单轮均输出: 规 ${fmtTokens(item.avgPlannerOutputPerTurn || 0)} / 执 ${fmtTokens(item.avgExecutorOutputPerTurn || 0)}${deltaStr}`
+        );
+      }
+      return escHtml(parts.join(' | '));
+    }
+
+    function renderOrchSavingsCell(savingsUsd, savingsPct, baselineUsd, opts = {}) {
+      if (savingsUsd === null || savingsUsd === undefined || baselineUsd === null || baselineUsd === undefined) {
+        return `<td class="num" style="color:var(--text-dim);" title="纯执行端历史片段，无对应规划模型基线">--</td>`;
+      }
+      if (opts.isSameUnitPrice && Math.abs(savingsUsd) < 0.005) {
+        const pOut = opts.avgPlannerOutputPerTurn || 0;
+        const eOut = opts.avgExecutorOutputPerTurn || 0;
+        const delta = opts.outputPerTurnDeltaPct;
+        let subText = '无单价差';
+        let subColor = 'var(--text-secondary)';
+        let deltaStr = '无单价差';
+        if (delta !== null && delta !== undefined) {
+          if (delta < 0) {
+            subText = `输出少 ${Math.abs(delta)}%`;
+            subColor = 'var(--ok-color)';
+            deltaStr = `少 ${Math.abs(delta)}%`;
+          } else if (delta > 0) {
+            subText = `输出多 ${delta}%`;
+            subColor = 'var(--warn-color)';
+            deltaStr = `多 ${delta}%`;
+          } else {
+            subText = '输出持平';
+            deltaStr = '持平';
+          }
+        }
+        const tip = `规划与执行模型单价一致，无法按单价差估算节省；执行端每轮平均输出(含思考) ${fmtTokens(eOut)}，规划端 ${fmtTokens(pOut)}（${deltaStr}）。`;
+        return `<td class="num" style="font-weight:700;color:var(--agy-color);line-height:1.22;white-space:nowrap;" title="${escHtml(tip)}">单价相同<br/><span class="orch-sub-line" style="color:${subColor};font-weight:600;">${escHtml(subText)}</span></td>`;
+      }
+      const isSaved = savingsUsd >= 0;
+      const color = isSaved ? 'var(--ok-color)' : 'var(--warn-color)';
+      const sign = isSaved ? '省 ' : '增 ';
+      const absUsd = Math.abs(savingsUsd);
+      const pctText = savingsPct !== null && savingsPct !== undefined
+        ? `${savingsPct >= 0 ? '-' : '+'}${Math.abs(savingsPct)}%`
+        : '';
+      return `<td class="num" style="font-weight:700;color:${color};line-height:1.2;" title="纯规划估算基线: ${fmtUsd(baselineUsd)}">${sign}${fmtUsd(absUsd)}${pctText ? `<br/><span style="font-size:0.62rem;font-weight:600;">${pctText}</span>` : ''}</td>`;
+    }
+
+    function renderOrchestratorPage() {
+      if (!currentSnapshot) return;
+      if (!detailsDialog?.open || detailsGrid?.dataset.activeTab !== 'orchestrator') return;
+
+      const root =
+        currentSnapshot.orchestratorStats?.[orchScope] ||
+        currentSnapshot.orchestratorStats?.all ||
+        { summary: {}, combos: [], recentSessions: [] };
+
+      const versionedCombos = root.combosByVersion?.[orchVerFilter];
+      const rawCombos = Array.isArray(versionedCombos)
+        ? versionedCombos
+        : (Array.isArray(root.combos) ? root.combos : []).filter(c => {
+            if (orchVerFilter === 'custom') return c.versions?.includes('custom');
+            if (orchVerFilter === 'legacy') return c.versions?.includes('legacy');
+            return true;
+          });
+      const rawSessions = Array.isArray(root.recentSessions) ? root.recentSessions : [];
+
+      const combos = [...rawCombos].sort((a, b) => {
+        if (orchSort === 'totalTokens') return (b.totalTokens || 0) - (a.totalTokens || 0);
+        if (orchSort === 'sessions') return b.sessionsCount - a.sessionsCount;
+        if (orchSort === 'offload') return b.offloadRatePct - a.offloadRatePct;
+        if (orchSort === 'savings') return (b.estimatedSavingsUsd ?? -Infinity) - (a.estimatedSavingsUsd ?? -Infinity);
+        return b.totalCostUsd - a.totalCostUsd;
+      });
+
+      if (orchSelectedPair && !combos.some(c => c.key === orchSelectedPair)) {
+        orchSelectedPair = null;
+      }
+
+      const qLower = orchSessionQuery.trim().toLowerCase();
+      const sessions = rawSessions.filter(s => {
+        if (orchVerFilter === 'custom' && s.version !== 'custom') return false;
+        if (orchVerFilter === 'legacy' && s.version !== 'legacy') return false;
+        if (orchSelectedPair && s.pair !== orchSelectedPair) return false;
+        if (qLower) {
+          const hay = `${s.title || ''} ${s.projectLabel || ''} ${s.pair || ''}`.toLowerCase();
+          if (!hay.includes(qLower)) return false;
+        }
+        return true;
+      });
+
+      const scopeLabel =
+        orchScope === 'all'
+          ? '全部历史'
+          : selectedDays === 'today'
+          ? '今日'
+          : selectedDays === 'all'
+          ? '全部'
+          : `近${selectedDays}天`;
+      document.getElementById('orch-scope-badge').textContent = scopeLabel;
+
+      const sm = root.summary || {};
+      const useFilteredSums = orchVerFilter !== 'all';
+      let kpiSessions = sm.totalSessions || 0;
+      let kpiTurns = sm.totalTurns || 0;
+      let kpiPlannerTurns = sm.plannerTurns || 0;
+      let kpiExecutorTurns = sm.executorTurns || 0;
+      let kpiPrompts = sm.totalPrompts || 0;
+      let kpiTotalTokens = sm.totalTokens || 0;
+      let kpiPlannerTokens = sm.plannerTokens || 0;
+      let kpiExecutorTokens = sm.executorTokens || 0;
+      let kpiInputTokens = sm.totalInputTokens || 0;
+      let kpiCacheWriteTokens = sm.totalCacheWriteTokens || 0;
+      let kpiCacheReadTokens = sm.totalCacheReadTokens || 0;
+      let kpiOutputTokens = sm.totalOutputTokens || 0;
+      let kpiCacheSavingsUsd = sm.cacheSavingsUsd || 0;
+      let kpiCost = sm.totalCostUsd || 0;
+      let kpiPlannerCost = sm.plannerCostUsd || 0;
+      let kpiExecutorCost = sm.executorCostUsd || 0;
+      let kpiBaseline = sm.comparableBaselineCostUsd || 0;
+      let kpiSavings = sm.estimatedSavingsUsd || 0;
+      let kpiCrossCombos = sm.crossPoolCombosCount || 0;
+      let kpiCrossSessions = sm.crossPoolSessionsCount || 0;
+      let kpiGeminiCost = sm.geminiCostUsd || 0;
+      let kpiTpCost = sm.thirdPartyCostUsd || 0;
+
+      if (useFilteredSums) {
+        kpiSessions = 0;
+        kpiTurns = 0;
+        kpiPlannerTurns = 0;
+        kpiExecutorTurns = 0;
+        kpiPrompts = 0;
+        kpiTotalTokens = 0;
+        kpiPlannerTokens = 0;
+        kpiExecutorTokens = 0;
+        kpiInputTokens = 0;
+        kpiCacheWriteTokens = 0;
+        kpiCacheReadTokens = 0;
+        kpiOutputTokens = 0;
+        kpiCacheSavingsUsd = 0;
+        kpiCost = 0;
+        kpiPlannerCost = 0;
+        kpiExecutorCost = 0;
+        kpiBaseline = 0;
+        kpiSavings = 0;
+        kpiCrossCombos = 0;
+        kpiCrossSessions = 0;
+        kpiGeminiCost = 0;
+        kpiTpCost = 0;
+        for (const c of combos) {
+          kpiSessions += c.sessionsCount;
+          kpiTurns += c.totalTurns;
+          kpiPlannerTurns += c.plannerTurns;
+          kpiExecutorTurns += c.executorTurns;
+          kpiPrompts += c.promptsCount;
+          kpiTotalTokens += c.totalTokens || 0;
+          kpiPlannerTokens += c.plannerTokens || 0;
+          kpiExecutorTokens += c.executorTokens || 0;
+          kpiInputTokens += c.inputTokens || 0;
+          kpiCacheWriteTokens += c.cacheWriteTokens || 0;
+          kpiCacheReadTokens += c.cacheReadTokens || 0;
+          kpiOutputTokens += c.outputTokens || 0;
+          kpiCacheSavingsUsd += c.cacheSavingsUsd || 0;
+          kpiCost += c.totalCostUsd;
+          kpiPlannerCost += c.plannerCostUsd;
+          kpiExecutorCost += c.executorCostUsd;
+          if (c.baselineCostUsd !== null) {
+            kpiBaseline += c.baselineCostUsd;
+            kpiSavings += c.estimatedSavingsUsd || 0;
+          }
+          if (c.isCrossPool) {
+            kpiCrossCombos += 1;
+            kpiCrossSessions += c.sessionsCount;
+          }
+          kpiGeminiCost += c.geminiCostUsd;
+          kpiTpCost += c.thirdPartyCostUsd;
+        }
+      }
+
+      const kpiOffload = kpiTurns > 0 ? Number(((kpiExecutorTurns / kpiTurns) * 100).toFixed(1)) : 0;
+      const kpiTokenOffload = kpiTotalTokens > 0 ? Number(((kpiExecutorTokens / kpiTotalTokens) * 100).toFixed(1)) : 0;
+      const kpiInputPool = kpiInputTokens + kpiCacheWriteTokens + kpiCacheReadTokens;
+      const kpiCacheHitRate = kpiInputPool > 0 ? Number(((kpiCacheReadTokens / kpiInputPool) * 100).toFixed(1)) : 0;
+      const kpiSavingsPct = kpiBaseline > 0 ? Number(((kpiSavings / kpiBaseline) * 100).toFixed(1)) : 0;
+      const agyTotal = sm.agyTotalCostUsd || 0;
+      const kpiAgyShare = agyTotal > 0 ? Number(((kpiCost / agyTotal) * 100).toFixed(1)) : 0;
+
+      document.getElementById('orch-kpi-sessions').textContent = `${kpiSessions} 会话`;
+      document.getElementById('orch-kpi-turns').textContent = `${kpiTurns.toLocaleString()} 轮`;
+      document.getElementById('orch-kpi-ver-sub').textContent =
+        `${kpiPrompts} 提问 · 新版 ${sm.customSessions || 0} / 旧版 ${sm.legacySessions || 0}`;
+
+      document.getElementById('orch-kpi-offload').textContent = `${kpiOffload}%`;
+      document.getElementById('orch-kpi-role-split').textContent =
+        `规 ${kpiPlannerTurns} / 执 ${kpiExecutorTurns}`;
+      document.getElementById('orch-kpi-offload-sub').textContent =
+        `Token 执 ${kpiTokenOffload}% (${fmtTokens(kpiPlannerTokens)} / ${fmtTokens(kpiExecutorTokens)})`;
+
+      document.getElementById('orch-kpi-cost').textContent = fmtUsd(kpiCost);
+      const kpiTokensEl = document.getElementById('orch-kpi-tokens');
+      if (kpiTokensEl) {
+        kpiTokensEl.textContent = `${fmtTokens(kpiTotalTokens)} tok`;
+        kpiTokensEl.title = `编排总 Token: ${fmtTokens(kpiTotalTokens)} | 新输入: ${fmtTokens(kpiInputTokens)} | 缓存读: ${fmtTokens(kpiCacheReadTokens)} | 输出(含思考): ${fmtTokens(kpiOutputTokens)} | 缓存节约: ${fmtUsd(kpiCacheSavingsUsd)}`;
+      }
+      document.getElementById('orch-kpi-share-tag').textContent = `占 AGY ${kpiAgyShare}%`;
+      document.getElementById('orch-kpi-cost-sub').textContent =
+        `规 ${fmtUsd(kpiPlannerCost)} · 执 ${fmtUsd(kpiExecutorCost)} · 命中 ${kpiCacheHitRate}%`;
+
+      const savSign = kpiSavings >= 0 ? '省 ' : '增 ';
+      document.getElementById('orch-kpi-savings').textContent = `${savSign}${fmtUsd(Math.abs(kpiSavings))}`;
+      document.getElementById('orch-kpi-savings').style.color =
+        kpiSavings >= 0 ? 'var(--ok-color)' : 'var(--warn-color)';
+      document.getElementById('orch-kpi-savings-pct').textContent =
+        kpiBaseline > 0 ? `${kpiSavingsPct >= 0 ? '-' : '+'}${Math.abs(kpiSavingsPct)}%` : '--%';
+      document.getElementById('orch-kpi-baseline').textContent = `基线 ${fmtUsd(kpiBaseline)}`;
+
+      document.getElementById('orch-kpi-combos').textContent = `${combos.length} 组合`;
+      document.getElementById('orch-kpi-cross-sessions').textContent = `${kpiCrossSessions} 跨池会话`;
+      document.getElementById('orch-kpi-cross-tag').textContent = `${kpiCrossCombos} 跨池`;
+      document.getElementById('orch-kpi-pool-split').textContent =
+        `Gemini ${fmtUsd(kpiGeminiCost)} · 第三方 ${fmtUsd(kpiTpCost)}`;
+
+      document.getElementById('orch-combo-summary').textContent =
+        `${combos.length} 个组合 · ${kpiSessions} 会话 · ${kpiTurns.toLocaleString()} 轮 · ${fmtTokens(kpiTotalTokens)} tok`;
+
+      const combosTbody = document.getElementById('orch-combos-tbody');
+      combosTbody.innerHTML =
+        combos
+          .map(c => {
+            const verBadge = c.isCustomSelectable
+              ? (c.versions.includes('legacy')
+                ? '<span class="badge badge-orch">自选+旧版</span>'
+                : '<span class="badge badge-orch">新版自选</span>')
+              : '<span class="badge badge-today">旧版固定</span>';
+            const crossBadge = c.isCrossPool
+              ? ' <span class="badge badge-tp" title="规划与执行跨 Gemini 原生池 / Claude·GPT 第三方池">跨池</span>'
+              : '';
+            const planPct = Math.max(0, 100 - c.offloadRatePct);
+            const tpsMain =
+              c.avgPlannerTps > 0 || c.avgExecutorTps > 0
+                ? `${c.avgPlannerTps > 0 ? c.avgPlannerTps : '--'} / ${c.avgExecutorTps > 0 ? c.avgExecutorTps : '--'}<span style="font-size:0.6rem;color:var(--text-secondary);">/s</span>`
+                : '<span style="color:var(--text-secondary);">--</span>';
+            const outSub =
+              (c.avgPlannerOutputPerTurn || 0) > 0 || (c.avgExecutorOutputPerTurn || 0) > 0
+                ? `每轮 ${fmtTokens(c.avgPlannerOutputPerTurn || 0)} / ${fmtTokens(c.avgExecutorOutputPerTurn || 0)}`
+                : '每轮 --';
+            const tpsOutTip = `规划均速 ${c.avgPlannerTps || '--'} tok/s · 每轮均输出 ${fmtTokens(c.avgPlannerOutputPerTurn || 0)} | 执行均速 ${c.avgExecutorTps || '--'} tok/s · 每轮均输出 ${fmtTokens(c.avgExecutorOutputPerTurn || 0)}${c.outputPerTurnDeltaPct !== null && c.outputPerTurnDeltaPct !== undefined ? ` (${c.outputPerTurnDeltaPct > 0 ? '+' : ''}${c.outputPerTurnDeltaPct}%)` : ''}`;
+            const hitTip = `总缓存命中率 ${c.cacheHitRate ?? 0}% (缓存读 ${fmtTokens(c.cacheReadTokens || 0)} · 缓存节约 ${fmtUsd(c.cacheSavingsUsd || 0)}) | 规划端 ${fmtOrchRate(c.plannerCacheHitRate)} (读 ${fmtTokens(c.plannerCacheReadTokens || 0)}) | 执行端 ${fmtOrchRate(c.executorCacheHitRate)} (读 ${fmtTokens(c.executorCacheReadTokens || 0)})`;
+            const isSelected = orchSelectedPair === c.key;
+            return `
+              <tr class="orch-combo-row${isSelected ? ' is-selected' : ''}" data-orch-pair="${escHtml(c.key)}" title="点击筛选下方该组合的会话记录">
+                <td>
+                  <div class="orch-pair-cell">
+                    <span>${escHtml(c.key)}</span>
+                    ${verBadge}${crossBadge}
+                  </div>
+                </td>
+                <td class="num">${c.sessionsCount} 会话<br/><span class="orch-sub-line">${c.promptsCount} 提问</span></td>
+                <td>
+                  <div class="orch-ratio-wrap" title="规划 ${c.plannerTurns} 轮 (${planPct.toFixed(1)}%) / 执行 ${c.executorTurns} 轮 (${c.offloadRatePct}%)">
+                    <span style="font-family:var(--font-mono);font-size:0.68rem;">规 ${c.plannerTurns} / 执 ${c.executorTurns} · <strong>${c.offloadRatePct}%</strong></span>
+                    <div class="orch-ratio-bar">
+                      <div class="orch-ratio-plan" style="width:${planPct}%;"></div>
+                      <div class="orch-ratio-exec" style="width:${c.offloadRatePct}%;"></div>
+                    </div>
+                  </div>
+                </td>
+                <td class="num" style="line-height:1.2;" title="${buildOrchTokenTooltip(c)}">
+                  <span style="font-weight:700;">${fmtTokens(c.totalTokens || 0)}</span><br/>
+                  <span class="orch-sub-line">规 ${fmtTokens(c.plannerTokens || 0)} / 执 ${fmtTokens(c.executorTokens || 0)}</span>
+                </td>
+                <td class="num" style="line-height:1.2;" title="${escHtml(hitTip)}">
+                  <span style="font-weight:700;">${c.cacheHitRate ?? 0}%</span><br/>
+                  <span class="orch-sub-line">${fmtOrchRate(c.plannerCacheHitRate)} / ${fmtOrchRate(c.executorCacheHitRate)}</span>
+                </td>
+                <td class="num" style="line-height:1.2;" title="${escHtml(tpsOutTip)}">${tpsMain}<br/><span class="orch-sub-line">${outSub}</span></td>
+                <td class="num" style="line-height:1.2;">规 ${fmtUsd(c.plannerCostUsd)}<br/><span class="orch-sub-line">执 ${fmtUsd(c.executorCostUsd)}</span></td>
+                <td class="num" style="line-height:1.2;white-space:nowrap;" title="单轮均价: ${fmtCostSmart(c.avgCostPerTurn || 0)}">${fmtCostSmart(c.avgCostPerSession)}<span class="orch-unit">/会话</span><br/><span class="orch-sub-line">${fmtCostSmart(c.avgCostPerPrompt)}/提问</span></td>
+                <td class="num" style="font-weight:700;">${fmtUsd(c.totalCostUsd)}</td>
+                ${renderOrchSavingsCell(c.estimatedSavingsUsd, c.savingsPct, c.baselineCostUsd, c)}
+              </tr>
+            `;
+          })
+          .join('') || `<tr><td colspan="10" style="text-align:center;color:var(--text-secondary);padding:1.2rem;">当前筛选下暂无 Orchestrator 编排记录</td></tr>`;
+
+      const chipEl = document.getElementById('orch-pair-filter-chip');
+      if (chipEl) {
+        if (orchSelectedPair) {
+          chipEl.hidden = false;
+          chipEl.textContent = `筛选: ${orchSelectedPair} ✕`;
+        } else {
+          chipEl.hidden = true;
+          chipEl.textContent = '';
+        }
+      }
+
+      document.getElementById('orch-sessions-summary').textContent =
+        orchSelectedPair || qLower ? `匹配 ${sessions.length} 个会话` : `最近 ${sessions.length} 个会话`;
+      const sessTbody = document.getElementById('orch-sessions-tbody');
+      sessTbody.innerHTML =
+        sessions
+          .map(s => {
+            const verTag = s.version === 'legacy'
+              ? '<span class="badge badge-today">旧版</span>'
+              : '<span class="badge badge-orch">自选</span>';
+            const crossTag = s.isCrossPool ? ' <span class="badge badge-tp">跨池</span>' : '';
+            const planPct = Math.max(0, 100 - s.offloadRatePct);
+            const sessHitTip = `总缓存命中率 ${s.cacheHitRate ?? 0}% (缓存读 ${fmtTokens(s.cacheReadTokens || 0)} · 缓存节约 ${fmtUsd(s.cacheSavingsUsd || 0)}) | 规划端 ${fmtOrchRate(s.plannerCacheHitRate)} / 执行端 ${fmtOrchRate(s.executorCacheHitRate)}`;
+            return `
+              <tr>
+                <td style="color:var(--text-secondary);white-space:nowrap;" title="${fmtTz8Full(s.lastTimestamp)}">${fmtRelativeTime(s.lastTimestamp)}</td>
+                <td class="truncate-cell" style="font-weight:700;max-inline-size:175px;" title="${escHtml(s.title)}">${escHtml(s.title)}</td>
+                <td class="truncate-cell" style="color:var(--text-secondary);max-inline-size:105px;" title="${escHtml(s.projectLabel || '--')}">${escHtml(s.projectLabel || '--')}</td>
+                <td style="white-space:normal;min-inline-size:160px;max-inline-size:235px;line-height:1.22;"><span style="font-weight:600;">${escHtml(s.pair)}</span> ${verTag}${crossTag}</td>
+                <td>
+                  <div class="orch-ratio-wrap" style="min-inline-size:96px;" title="${s.promptsCount || 1} 提问 · 规划 ${s.plannerTurns} 轮 / 执行 ${s.executorTurns} 轮 (${s.offloadRatePct}%)">
+                    <span style="font-family:var(--font-mono);font-size:0.68rem;">规 ${s.plannerTurns} / 执 ${s.executorTurns} · <strong>${s.offloadRatePct}%</strong></span>
+                    <div class="orch-ratio-bar">
+                      <div class="orch-ratio-plan" style="width:${planPct}%;"></div>
+                      <div class="orch-ratio-exec" style="width:${s.offloadRatePct}%;"></div>
+                    </div>
+                  </div>
+                </td>
+                <td class="num" style="line-height:1.2;white-space:nowrap;" title="${buildOrchTokenTooltip(s)}">
+                  <span style="font-weight:700;">${fmtTokens(s.totalTokens || 0)}</span><br/>
+                  <span class="orch-sub-line">${fmtTokens(s.plannerTokens || 0)} / ${fmtTokens(s.executorTokens || 0)}</span>
+                </td>
+                <td class="num" style="line-height:1.2;white-space:nowrap;" title="${escHtml(sessHitTip)}">
+                  <span>${s.cacheHitRate ?? 0}%</span><br/>
+                  <span class="orch-sub-line">${fmtOrchRate(s.plannerCacheHitRate)} / ${fmtOrchRate(s.executorCacheHitRate)}</span>
+                </td>
+                <td class="num" style="line-height:1.2;white-space:nowrap;">
+                  <span style="font-weight:700;">${fmtUsd(s.costUsd)}</span><br/>
+                  <span class="orch-sub-line">${fmtUsd(s.plannerCostUsd || 0)} / ${fmtUsd(s.executorCostUsd || 0)}</span>
+                </td>
+                ${renderOrchSavingsCell(s.estimatedSavingsUsd, s.savingsPct, s.baselineCostUsd, s)}
+              </tr>
+            `;
+          })
+          .join('') || `<tr><td colspan="9" style="text-align:center;color:var(--text-secondary);padding:1rem;">暂无匹配的编排会话</td></tr>`;
+    }
+
+    document.querySelectorAll('#orch-scope-toggle button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#orch-scope-toggle button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        orchScope = btn.dataset.orchScope;
+        renderOrchestratorPage();
+      });
+    });
+    document.querySelectorAll('#orch-ver-toggle button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#orch-ver-toggle button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        orchVerFilter = btn.dataset.orchVer;
+        renderOrchestratorPage();
+      });
+    });
+    document.querySelectorAll('#orch-sort-toggle button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#orch-sort-toggle button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        orchSort = btn.dataset.orchSort;
+        renderOrchestratorPage();
+      });
+    });
+    document.getElementById('orch-combos-tbody')?.addEventListener('click', e => {
+      const row = e.target.closest('tr[data-orch-pair]');
+      if (!row) return;
+      const pair = row.getAttribute('data-orch-pair');
+      orchSelectedPair = orchSelectedPair === pair ? null : pair;
+      renderOrchestratorPage();
+    });
+    document.getElementById('orch-pair-filter-chip')?.addEventListener('click', () => {
+      orchSelectedPair = null;
+      renderOrchestratorPage();
+    });
+    document.getElementById('orch-session-search')?.addEventListener('input', e => {
+      orchSessionQuery = e.target.value || '';
+      renderOrchestratorPage();
+    });
+
     if (window.location.hash === '#tier-cost') {
       setDetailsTab('tier-cost');
       detailsDialog.showModal();
+    } else if (window.location.hash === '#orchestrator') {
+      setDetailsTab('orchestrator');
+      detailsDialog.showModal();
     }
 
+    document.getElementById('scan-status')?.addEventListener('click', () => {
+      clearSnapshotRetryTimer();
+      fetchSnapshot(true);
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && (snapshotFailCount > 0 || Date.now() - lastSyncOkAt >= 25000)) {
+        clearSnapshotRetryTimer();
+        fetchSnapshot(false);
+      }
+    });
+
+    window.addEventListener('online', () => {
+      clearSnapshotRetryTimer();
+      fetchSnapshot(false);
+    });
+
     fetchSnapshot();
-    setInterval(fetchSnapshot, 30000);
+    setInterval(() => {
+      if (document.hidden || snapshotInFlight || snapshotRetryTimer) return;
+      fetchSnapshot(false);
+    }, 30000);
   </script>
 </body>
 </html>

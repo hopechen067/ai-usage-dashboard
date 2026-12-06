@@ -1,18 +1,50 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { exec, execSync, spawn } from 'node:child_process';
 import * as initialCollector from './collector.mjs';
 
+const SERVER_VERSION = 2;
 const PORT = Number(process.env.PORT || 4321);
 const PUBLIC_DIR = path.resolve(import.meta.dirname, '..', 'public');
+const DATA_DIR = path.resolve(import.meta.dirname, '..', 'data');
+const SERVER_ERROR_LOG = path.join(DATA_DIR, 'server-error.log');
 const COLLECTOR_PATH = path.resolve(import.meta.dirname, 'collector.mjs');
 const PRICING_PATH = path.resolve(import.meta.dirname, 'pricing.mjs');
 const HOOK_SCRIPT_PATH = path.resolve(import.meta.dirname, 'hook-receiver.mjs').replace(/\\/g, '/');
 const FLOATING_BALL_SCRIPT = path.resolve(import.meta.dirname, 'floating-ball.ps1');
 const shouldOpenBrowser = process.argv.includes('--open');
 const shouldOpenWidget = process.argv.includes('--widget');
+const shouldDaemonize = process.argv.includes('--daemon');
+const shouldForceRestart = process.argv.includes('--restart') || process.argv.includes('--replace');
+
+function appendServerLog(tag, err) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const detail = err instanceof Error ? err.stack || err.message : String(err);
+    const line = `[${new Date().toISOString()}] [${tag}] (pid=${process.pid}) ${detail}\n`;
+    if (fs.existsSync(SERVER_ERROR_LOG)) {
+      const st = fs.statSync(SERVER_ERROR_LOG);
+      if (st.size > 512 * 1024) {
+        const tail = fs.readFileSync(SERVER_ERROR_LOG, 'utf8').slice(-256 * 1024);
+        fs.writeFileSync(SERVER_ERROR_LOG, tail + line, 'utf8');
+        return;
+      }
+    }
+    fs.appendFileSync(SERVER_ERROR_LOG, line, 'utf8');
+  } catch {}
+}
+
+process.on('uncaughtException', err => {
+  appendServerLog('uncaughtException', err);
+  console.error('[server] uncaughtException:', err);
+});
+
+process.on('unhandledRejection', reason => {
+  appendServerLog('unhandledRejection', reason);
+  console.error('[server] unhandledRejection:', reason);
+});
 
 let activeCollector = initialCollector;
 let lastCollectorSig = '';
@@ -74,12 +106,21 @@ function openBrowser(url) {
 }
 
 function sendJson(res, status, data) {
-  const body = JSON.stringify(data);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store'
-  });
-  res.end(body);
+  if (res.destroyed || res.writableEnded) return;
+  try {
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+    const body = JSON.stringify(data);
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store'
+    });
+    res.end(body);
+  } catch (err) {
+    appendServerLog('sendJson', err);
+  }
 }
 
 function readJsonBody(req) {
@@ -101,6 +142,17 @@ function readJsonBody(req) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+
+    if (req.method === 'GET' && url.pathname === '/api/health') {
+      return sendJson(res, 200, {
+        ok: true,
+        service: 'ai-usage-dashboard',
+        serverVersion: SERVER_VERSION,
+        pid: process.pid,
+        port: PORT,
+        uptimeSec: Math.round(process.uptime())
+      });
+    }
 
     if (req.method === 'GET' && url.pathname === '/api/snapshot') {
       const daysParam = url.searchParams.get('days') || '30';
@@ -138,26 +190,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const collector = await getCollector();
       const result = await collector.syncOfficialQuotasNow({
-        pool: body.pool || 'all',
-        clearStaleManual: body.clearStaleManual !== false
-      });
-      return sendJson(res, 200, result);
-    }
-
-    if (req.method === 'POST' && (url.pathname === '/api/quota-reset' || url.pathname === '/api/quota-reset/revert')) {
-      const body = await readJsonBody(req);
-      if (!body.pool) return sendJson(res, 400, { error: 'Missing pool' });
-      const collector = await getCollector();
-      if (url.pathname === '/api/quota-reset/revert' || body.action === 'revert') {
-        const result = collector.revertManualQuotaReset({ pool: body.pool });
-        return sendJson(res, 200, result);
-      }
-      if (!body.mode) return sendJson(res, 400, { error: 'Missing mode (in_cycle | recalculate)' });
-      const result = await collector.triggerManualQuotaReset({
-        pool: body.pool,
-        mode: body.mode,
-        resetAt: body.resetAt || null,
-        note: body.note || ''
+        pool: body.pool || 'all'
       });
       return sendJson(res, 200, result);
     }
@@ -192,19 +225,69 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
   } catch (err) {
-    sendJson(res, 500, { error: err.message });
+    appendServerLog('request', err);
+    sendJson(res, 500, { error: err?.message || String(err) });
   }
 });
 
-let retriedPortReplace = false;
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 70_000;
+server.requestTimeout = 120_000;
+
+function probeExistingServer(port, timeoutMs = 1500) {
+  return new Promise(resolve => {
+    const req = http.get(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: '/api/health',
+        timeout: timeoutMs
+      },
+      res => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          resolve(null);
+          return;
+        }
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          } catch {
+            resolve(null);
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+  });
+}
+
+function isHealthyCurrentServer(info) {
+  return Boolean(
+    info &&
+      info.ok === true &&
+      info.service === 'ai-usage-dashboard' &&
+      Number(info.serverVersion || 0) >= SERVER_VERSION
+  );
+}
+
+let portReplaceInProgress = false;
+let portRetryCount = 0;
 
 function killProcessOnPort(port) {
   try {
     if (process.platform === 'win32') {
-      const out = execSync(`netstat -ano | findstr :${port}`, { encoding: 'utf8', timeout: 3000 });
+      const out = execSync(`netstat -ano -p tcp`, { encoding: 'utf8', timeout: 3000 });
+      const addrRe = new RegExp(`(?:127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::\\]|\\[::1\\]):${port}(?:\\s|$)`);
       const pids = new Set();
       for (const line of out.split(/\r?\n/)) {
-        if (/LISTENING/i.test(line)) {
+        if (/LISTENING/i.test(line) && addrRe.test(line)) {
           const parts = line.trim().split(/\s+/);
           const pid = Number(parts.at(-1));
           if (pid && pid !== process.pid) pids.add(pid);
@@ -225,48 +308,128 @@ function killProcessOnPort(port) {
   }
 }
 
-server.on('error', err => {
+server.on('error', async err => {
   if (err.code === 'EADDRINUSE') {
-    if (!retriedPortReplace && killProcessOnPort(PORT)) {
-      retriedPortReplace = true;
-      console.log(`  检测到旧版后台服务占用端口 ${PORT}，正在自动热替换重启...`);
-      setTimeout(() => {
-        server.listen(PORT, '127.0.0.1');
-      }, 350);
+    const url = `http://127.0.0.1:${PORT}`;
+    if (portReplaceInProgress) {
+      if (portRetryCount < 20) {
+        portRetryCount += 1;
+        setTimeout(() => {
+          server.listen(PORT, '127.0.0.1');
+        }, 250);
+        return;
+      }
+      appendServerLog('EADDRINUSE', new Error(`Port ${PORT} still busy after ${portRetryCount} retries`));
+      console.error(`端口 ${PORT} 在等待释放后仍被占用，启动失败。`);
+      process.exit(1);
       return;
     }
-    const url = `http://127.0.0.1:${PORT}`;
+
+    const existing = await probeExistingServer(PORT, 1500);
+    if (!shouldForceRestart && isHealthyCurrentServer(existing)) {
+      console.log(`================================================================`);
+      console.log(`  全局使用量仪表盘服务已在后台健康运行中！(PID ${existing.pid})`);
+      console.log(`  直接访问: ${url}`);
+      console.log(`================================================================`);
+      if (shouldOpenBrowser) {
+        openBrowser(url);
+      }
+      if (shouldOpenWidget) {
+        launchFloatingBall();
+      }
+      process.exit(0);
+      return;
+    }
+
+    portReplaceInProgress = true;
+    portRetryCount = 0;
+    const killed = killProcessOnPort(PORT);
+    if (killed) {
+      console.log(`  检测到旧版或异常服务占用端口 ${PORT}，正在平滑热替换重启...`);
+    }
+    setTimeout(() => {
+      server.listen(PORT, '127.0.0.1');
+    }, 250);
+  } else {
+    appendServerLog('server.error', err);
+    console.error('Server error:', err);
+    process.exit(1);
+  }
+});
+
+async function startMain() {
+  const url = `http://127.0.0.1:${PORT}`;
+  if (shouldDaemonize) {
+    const existing = await probeExistingServer(PORT, 1500);
+    if (!shouldForceRestart && isHealthyCurrentServer(existing)) {
+      console.log(`================================================================`);
+      console.log(`  全局使用量仪表盘服务已在后台健康运行中！(PID ${existing.pid})`);
+      console.log(`  直接访问: ${url}`);
+      console.log(`================================================================`);
+      if (shouldOpenBrowser) openBrowser(url);
+      if (shouldOpenWidget) launchFloatingBall();
+      process.exit(0);
+      return;
+    }
+
+    const childArgs = [fileURLToPath(import.meta.url)];
+    if (shouldForceRestart) childArgs.push('--restart');
+    const child = spawn(process.execPath, childArgs, {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    });
+    child.unref();
+
+    const oldPid = existing?.pid || null;
+    const deadline = Date.now() + 6000;
+    let readyInfo = null;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 200));
+      const info = await probeExistingServer(PORT, 800);
+      if (isHealthyCurrentServer(info) && (!shouldForceRestart || !oldPid || info.pid !== oldPid)) {
+        readyInfo = info;
+        break;
+      }
+    }
+
+    if (readyInfo) {
+      console.log(`================================================================`);
+      console.log(`  AI Usage & Quota Global Dashboard 已在后台常驻启动！(PID ${readyInfo.pid})`);
+      console.log(`  浏览器访问地址: ${url}`);
+      console.log(`================================================================`);
+      if (shouldOpenBrowser) openBrowser(url);
+      if (shouldOpenWidget) launchFloatingBall();
+      process.exit(0);
+      return;
+    }
+
+    console.error(`后台服务启动超时，请查看错误日志: ${SERVER_ERROR_LOG}`);
+    process.exit(1);
+    return;
+  }
+
+  server.listen(PORT, '127.0.0.1', () => {
     console.log(`================================================================`);
-    console.log(`  全局使用量仪表盘服务已在后台运行中！`);
-    console.log(`  直接访问: ${url}`);
+    console.log(`  AI Usage & Quota Global Dashboard 已启动！(PID ${process.pid})`);
+    console.log(`  浏览器访问地址: ${url}`);
     console.log(`================================================================`);
+    // Warm up SQLite cache, session scans & official quota sync immediately in background
+    if (typeof activeCollector.warmUpCollector === 'function') {
+      activeCollector.warmUpCollector().catch(err => appendServerLog('warmUpCollector', err));
+    }
     if (shouldOpenBrowser) {
       openBrowser(url);
     }
     if (shouldOpenWidget) {
       launchFloatingBall();
     }
-    process.exit(0);
-  } else {
-    console.error('Server error:', err);
-    process.exit(1);
-  }
-});
+  });
+}
 
-server.listen(PORT, '127.0.0.1', () => {
-  const url = `http://127.0.0.1:${PORT}`;
-  console.log(`================================================================`);
-  console.log(`  AI Usage & Quota Global Dashboard 已启动！`);
-  console.log(`  浏览器访问地址: ${url}`);
-  console.log(`================================================================`);
-  // Warm up SQLite cache, session scans & official quota sync immediately in background
-  if (typeof activeCollector.warmUpCollector === 'function') {
-    activeCollector.warmUpCollector().catch(() => {});
-  }
-  if (shouldOpenBrowser) {
-    openBrowser(url);
-  }
-  if (shouldOpenWidget) {
-    launchFloatingBall();
-  }
+startMain().catch(err => {
+  appendServerLog('startMain', err);
+  console.error('Failed to start server:', err);
+  process.exit(1);
 });

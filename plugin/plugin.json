@@ -1,0 +1,12 @@
+{
+  "name": "agy-usage-panel",
+  "displayName": "AGY Context & Usage",
+  "version": "1.0.0",
+  "description": "Antigravity lightweight native panel: Claude-style context window breakdown, prompt cache countdown, official quota pools, and Antigravity usage overview.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 AGY Context & Usage 面板查看当前上下文结构和缓存倒计时",
+    "看看当前 Antigravity 的 Gemini 与第三方模型配额还剩多少",
+    "统计最近 7 天在 Antigravity 上的 Token 消耗和缓存节省"
+  ]
+}
