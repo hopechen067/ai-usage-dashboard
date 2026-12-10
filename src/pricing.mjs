@@ -1,9 +1,9 @@
 // Model pricing & Subscription Quota estimation engine
 // Prices are in USD per 1M tokens (API-equivalent value for subscription ROI & quota weighting)
 
-import { resolveUnknownModel } from './model-registry.mjs';
+import { findModelOverride, loadOverrides, resolveUnknownModel } from './model-registry.mjs';
 
-export const PRICING_VERSION = 21;
+export const PRICING_VERSION = 22;
 
 // Gemini 4 Frontier (Carbon & Argon) Official Rates:
 // Thinking effort (low / medium / high / xhigh) uses the exact same unit price!
@@ -16,8 +16,8 @@ export const FLASH_STANDARD_START_MS = Date.parse('2027-01-01T00:00:00Z');
 // OpenAI ChatGPT Business fast mode (service_tier: fast / priority) promotional schedule:
 // Billed at standard (1x) rate through 2026-12-31 23:59:59 UTC; standard 2x fast rate resumes from 2027-01-01 00:00:00 UTC
 export const GPT_BUSINESS_FAST_STANDARD_START_MS = Date.parse('2027-01-01T00:00:00Z');
-// OpenAI GPT-6.2 Ultrafast official schedule: 3x promotional rate through 2027-02-28 UTC, 6x standard rate from 2027-03-01 UTC
-export const GPT_ULTRAFAST_STANDARD_START_MS = Date.parse('2027-03-01T00:00:00Z');
+// GPT-6.2 Ultrafast switches from 3x to 6x at midnight Pacific time.
+export const GPT_ULTRAFAST_STANDARD_START_MS = Date.parse('2027-03-01T00:00:00-08:00');
 
 export const GEMINI_ARGON_RATES = {
   intro: {
@@ -158,6 +158,19 @@ export const MODEL_PRICING = {
     outputPer1M: 0.50,
     cacheWritePer1M: 0.125,
     cacheReadPer1M: 0.01,
+    quotaWeight: 0.05,
+    longContextThreshold: 100_000,
+    longContextInputMultiplier: 5.0,
+    longContextOutputMultiplier: 5.0
+  },
+  'claude-haiku-4-5': {
+    label: 'Claude Haiku 4.5',
+    family: 'Claude Haiku',
+    provider: 'Anthropic',
+    inputPer1M: 1.00,
+    outputPer1M: 5.00,
+    cacheWritePer1M: 1.25,
+    cacheReadPer1M: 0.10,
     quotaWeight: 0.05
   },
 
@@ -176,6 +189,16 @@ export const MODEL_PRICING = {
     label: 'Claude Sonnet 5',
     family: 'Claude Sonnet',
     provider: 'Anthropic',
+    inputPer1M: 2.0,
+    outputPer1M: 10.0,
+    cacheWritePer1M: 2.50,
+    cacheReadPer1M: 0.20,
+    quotaWeight: 1.0
+  },
+  'claude-sonnet-4-6': {
+    label: 'Claude Sonnet 4.6',
+    family: 'Claude Sonnet',
+    provider: 'Anthropic',
     inputPer1M: 3.0,
     outputPer1M: 15.0,
     cacheWritePer1M: 3.75,
@@ -189,18 +212,28 @@ export const MODEL_PRICING = {
     inputPer1M: 8.0,
     outputPer1M: 40.0,
     cacheWritePer1M: 10.0,
-    cacheReadPer1M: 0.40,
+    cacheReadPer1M: 0.20,
     quotaWeight: 4.0
   },
   'claude-fable-5-1': {
     label: 'Claude Fable 5.1',
     family: 'Claude Fable',
     provider: 'Anthropic',
-    inputPer1M: 4.0,
-    outputPer1M: 20.0,
-    cacheWritePer1M: 5.0,
-    cacheReadPer1M: 0.20,
+    inputPer1M: 10.0,
+    outputPer1M: 50.0,
+    cacheWritePer1M: 12.50,
+    cacheReadPer1M: 0.25,
     quotaWeight: 2.0
+  },
+  'claude-fable-5': {
+    label: 'Claude Fable 5',
+    family: 'Claude Fable',
+    provider: 'Anthropic',
+    inputPer1M: 10.0,
+    outputPer1M: 50.0,
+    cacheWritePer1M: 12.50,
+    cacheReadPer1M: 1.00,
+    quotaWeight: 4.0
   },
 
   // Gemini 4 Carbon family (same intro/standard schedule as Argon: $2/$10/$0.10 thru 2026-11-30, $4/$20/$0.20 from 2026-12-01)
@@ -571,11 +604,14 @@ export const MODEL_PRICING = {
     label: 'GPT-5.6-Sol',
     family: 'GPT-5.6',
     provider: 'OpenAI',
-    inputPer1M: 4.00,
-    outputPer1M: 20.0,
-    cacheWritePer1M: 5.00,
-    cacheReadPer1M: 0.40,
-    quotaWeight: 2.0
+    inputPer1M: 5.00,
+    outputPer1M: 30.0,
+    cacheWritePer1M: 6.25,
+    cacheReadPer1M: 0.50,
+    quotaWeight: 2.0,
+    longContextThreshold: 272_000,
+    longContextInputMultiplier: 2.0,
+    longContextOutputMultiplier: 1.5
   },
   'gpt-5.6-terra': {
     label: 'GPT-5.6-Terra',
@@ -645,6 +681,16 @@ export const MODEL_PRICING = {
     outputPer1M: 10.0,
     cacheWritePer1M: 0.0,
     cacheReadPer1M: 1.25,
+    quotaWeight: 1.0
+  },
+  'gpt-4o-mini': {
+    label: 'GPT-4o mini',
+    family: 'GPT-4o',
+    provider: 'OpenAI',
+    inputPer1M: 0.15,
+    outputPer1M: 0.60,
+    cacheWritePer1M: 0.0,
+    cacheReadPer1M: 0.075,
     quotaWeight: 1.0
   },
   'gpt-oss-120b': {
@@ -808,26 +854,22 @@ export function normalizeModelKey(rawModel = '') {
 
   // Anthropic Claude Family
   if (m.includes('fable') || m.includes('mythos')) {
-    if (m.includes('5-1') || m.includes('5.1')) return 'claude-fable-5-1';
+    if (/(?:fable|mythos)[- ]5[.-]1\b/.test(m)) return 'claude-fable-5-1';
+    if (/(?:fable|mythos)[- ]5\b(?![.-][12]\b)/.test(m)) return 'claude-fable-5';
     return 'claude-fable-5-2';
   }
 
-  if (m.includes('opus')) {
-    if (m.includes('high')) return 'claude-opus-5-5-high';
-    if (m.includes('low')) return 'claude-opus-5-5-low';
-    if (m.includes('medium')) return 'claude-opus-5-5-medium';
-    if (m.includes('opus-5-5') || m.includes('opus 5.5')) return 'claude-opus-5-5';
-    return 'claude-opus-5';
+  const claudeFamily = m.match(/\b(opus|sonnet)\b/)?.[1];
+  if (claudeFamily) {
+    if (/(?:opus|sonnet)[- ]5[.-]5\b/.test(m)) {
+      const effort = m.match(/\b(high|medium|low)\b/)?.[1];
+      return `claude-${claudeFamily}-5-5${effort ? '-' + effort : ''}`;
+    }
+    if (claudeFamily === 'sonnet' && /sonnet[- ]4\b/.test(m)) return 'claude-sonnet-4-6';
+    return `claude-${claudeFamily}-5`;
   }
 
-  if (m.includes('sonnet')) {
-    if (m.includes('high')) return 'claude-sonnet-5-5-high';
-    if (m.includes('low')) return 'claude-sonnet-5-5-low';
-    if (m.includes('medium')) return 'claude-sonnet-5-5-medium';
-    if (m.includes('sonnet-5-5') || m.includes('sonnet 5.5')) return 'claude-sonnet-5-5';
-    return 'claude-sonnet-5';
-  }
-
+  if (/haiku[- ]4[.-]5\b/.test(m)) return 'claude-haiku-4-5';
   if (m.includes('haiku')) return 'claude-haiku-5-5';
   if (m.includes('gpt-oss')) return 'gpt-oss-120b';
 
@@ -835,20 +877,21 @@ export function normalizeModelKey(rawModel = '') {
   if (/gpt[- ]6[.-]2[- ]astra/.test(m)) return 'gpt-6.2-astra';
   if (/gpt[- ]6[.-]2[- ]sol/.test(m)) return 'gpt-6.2-sol';
   if (m.includes('gpt-6-astra') || m.includes('gpt-6 astra')) return 'gpt-6-astra';
-  if (m.includes('gpt-6.1-sol') || m.includes('gpt-6.1 sol')) return 'gpt-6.1-sol';
-  if (m.includes('gpt-6.1-terra') || m.includes('gpt-6.1 terra')) return 'gpt-6.1-terra';
+  if (/gpt[- ]6[.-]1[- ]sol/.test(m)) return 'gpt-6.1-sol';
+  if (/gpt[- ]6[.-]1[- ]terra/.test(m)) return 'gpt-6.1-terra';
   if (m.includes('gpt-6-sol') || m.includes('gpt-6 sol')) return 'gpt-6-sol';
   if (m.includes('gpt-6-terra') || m.includes('gpt-6 terra')) return 'gpt-6-terra';
   if (m.includes('gpt-6-luna') || m.includes('gpt-6 luna')) return 'gpt-6-luna';
   if (m.includes('gpt-reserve') || m.includes('gpt reserve')) return 'gpt-reserve';
-  if (m.includes('gpt-5.6-terra') || m.includes('gpt-5.6 terra')) return 'gpt-5.6-terra';
-  if (m.includes('gpt-5.6-luna') || m.includes('gpt-5.6 luna')) return 'gpt-5.6-luna';
-  if (m.includes('gpt-5.6-sol') || m.includes('gpt-5.6 sol') || m === 'gpt-5.6' || /^gpt-5\.6(\s|\(|-)/.test(m)) {
+  if (/gpt[- ]5[.-]6[- ]terra/.test(m)) return 'gpt-5.6-terra';
+  if (/gpt[- ]5[.-]6[- ]luna/.test(m)) return 'gpt-5.6-luna';
+  if (/gpt[- ]5[.-]6\b/.test(m)) {
     return 'gpt-5.6-sol';
   }
   if (m.includes('codex-auto-review') || m.includes('auto-review')) return 'codex-auto-review';
   if (m.includes('o4-mini')) return 'o4-mini';
   if (m === 'o3' || m.startsWith('o3-') || m.startsWith('o3 ')) return 'o3';
+  if (m.includes('gpt-4o-mini')) return 'gpt-4o-mini';
   if (m.includes('gpt-4o')) return 'gpt-4o';
   if (m === 'gpt-5' || /^gpt-5(\s*\(|-(high|medium|low|xhigh|minimal|202\d))/.test(m)) return 'gpt-5';
 
@@ -907,14 +950,27 @@ export function normalizeModelKey(rawModel = '') {
 }
 
 const RATE_FIELDS = ['inputPer1M', 'outputPer1M', 'cacheWritePer1M', 'cacheReadPer1M', 'quotaWeight'];
+const NO_OVERRIDES = Object.freeze({});
+
+function applyModelOverride(spec, override) {
+  if (!override) return spec;
+  const custom = { ...spec, pricingTier: 'custom', estimatedFrom: null };
+  for (const field of RATE_FIELDS) {
+    if (Number.isFinite(override[field]) && override[field] >= 0) custom[field] = override[field];
+  }
+  for (const field of ['label', 'family', 'provider']) {
+    if (typeof override[field] === 'string' && override[field].trim()) custom[field] = override[field];
+  }
+  return custom;
+}
 
 // Models missing from MODEL_PRICING (e.g. a freshly released "Gemini 4 Carbon") are resolved via the
 // dynamic registry: manual override (data/model_overrides.json) > closest known sibling > default.
-function getDynamicModelSpec(rawModel, timestamp) {
-  const info = resolveUnknownModel(rawModel, Object.keys(MODEL_PRICING));
+function getDynamicModelSpec(rawModel, timestamp, overrides) {
+  const info = resolveUnknownModel(rawModel, Object.keys(MODEL_PRICING), overrides);
   if (!info) return null;
 
-  const inherited = info.inheritFrom ? getModelSpec(info.inheritFrom, timestamp) : null;
+  const inherited = info.inheritFrom ? getModelSpec(info.inheritFrom, timestamp, NO_OVERRIDES) : null;
   if (!inherited && !info.overrides) return null;
 
   const spec = {
@@ -923,25 +979,33 @@ function getDynamicModelSpec(rawModel, timestamp) {
     family: info.family,
     provider: info.provider
   };
-  for (const f of RATE_FIELDS) {
-    if (typeof info.overrides?.[f] === 'number') spec[f] = info.overrides[f];
-  }
-  spec.pricingTier = info.overrides ? 'custom' : 'estimated';
-  spec.estimatedFrom = info.overrides ? null : info.inheritFrom;
-  return spec;
+  spec.pricingTier = 'estimated';
+  spec.estimatedFrom = info.inheritFrom;
+  return applyModelOverride(spec, info.overrides);
 }
 
 export function isKnownModel(rawModel) {
-  return Boolean(MODEL_PRICING[normalizeModelKey(rawModel)]);
+  return Object.hasOwn(MODEL_PRICING, normalizeModelKey(rawModel));
 }
 
-export function getModelSpec(rawModel, timestamp = null) {
+export function getModelSpec(rawModel, timestamp = null, overrides = loadOverrides()) {
   const key = normalizeModelKey(rawModel);
-  if (!MODEL_PRICING[key]) {
-    const dyn = getDynamicModelSpec(rawModel, timestamp);
+  const builtin = Object.hasOwn(MODEL_PRICING, key) ? MODEL_PRICING[key] : null;
+  if (!builtin) {
+    const dyn = getDynamicModelSpec(rawModel, timestamp, overrides);
     if (dyn) return dyn;
   }
-  const baseSpec = MODEL_PRICING[key] || {
+  const spec = getBuiltinModelSpec(rawModel, key, builtin, timestamp);
+  const override = findModelOverride(rawModel, overrides, key);
+  if (override?.inheritFrom && Object.hasOwn(MODEL_PRICING, override.inheritFrom)) {
+    const inherited = getModelSpec(override.inheritFrom, timestamp, NO_OVERRIDES);
+    return applyModelOverride({ ...inherited, label: spec.label, family: spec.family, provider: spec.provider }, override);
+  }
+  return applyModelOverride(spec, override);
+}
+
+function getBuiltinModelSpec(rawModel, key, builtin, timestamp) {
+  const baseSpec = builtin || {
     label: rawModel || 'Unknown Model',
     family: 'Other',
     provider: 'Unknown',
@@ -1021,8 +1085,8 @@ export function calculateTurnCost({
   planType = null,
   disableLongContext = false,
   timestamp = null
-}) {
-  const spec = getModelSpec(model, timestamp);
+}, overrides = loadOverrides()) {
+  const spec = getModelSpec(model, timestamp, overrides);
   const totalPromptTokens = inputTokens + cacheReadTokens + cacheCreationTokens;
   const isLongContext =
     !disableLongContext &&
@@ -1038,7 +1102,9 @@ export function calculateTurnCost({
   let tierTag = null;
   if (tierNorm === 'ultrafast' || tierNorm === 'ultra_fast') {
     const isStandardUltrafast = !Number.isNaN(tsMs) && tsMs >= GPT_ULTRAFAST_STANDARD_START_MS;
-    tierMult = isStandardUltrafast ? 6.0 : 3.0;
+    const key = normalizeModelKey(model);
+    const alwaysStandardUltrafast = key === 'gpt-6.1-sol' || key === 'gpt-6-astra';
+    tierMult = isStandardUltrafast || alwaysStandardUltrafast ? 6.0 : 3.0;
     tierTag = 'ultrafast';
   } else if (tierNorm === 'fast' || tierNorm === 'priority') {
     const isStandardFast = !Number.isNaN(tsMs) && tsMs >= GPT_BUSINESS_FAST_STANDARD_START_MS;

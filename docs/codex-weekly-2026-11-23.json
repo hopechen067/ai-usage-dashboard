@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "platform": "codex",
+  "methodology": "codex-rollout-v1",
+  "period": {
+    "timeZone": "Asia/Shanghai",
+    "startDate": "2026-11-23",
+    "endDate": "2026-11-30",
+    "startInclusive": "2026-11-23T00:00:00+08:00",
+    "endExclusive": "2026-11-30T00:00:00+08:00"
+  },
+  "plan": {
+    "id": "pro",
+    "reason": null
+  },
+  "totals": {
+    "totalTokens": 111,
+    "inputTokens": 77,
+    "cachedInputTokens": null,
+    "outputTokens": 34,
+    "reasoningOutputTokens": null
+  },
+  "byModelAndSpeed": [
+    {
+      "model": "gpt-5.4",
+      "speedTier": "fast",
+      "tokens": {
+        "totalTokens": 20,
+        "inputTokens": 14,
+        "cachedInputTokens": 0,
+        "outputTokens": 6,
+        "reasoningOutputTokens": 2
+      }
+    },
+    {
+      "model": "gpt-5.4",
+      "speedTier": "standard",
+      "tokens": {
+        "totalTokens": 80,
+        "inputTokens": 56,
+        "cachedInputTokens": 19,
+        "outputTokens": 24,
+        "reasoningOutputTokens": 7
+      }
+    },
+    {
+      "model": "unknown",
+      "speedTier": "unknown",
+      "tokens": {
+        "totalTokens": 11,
+        "inputTokens": 7,
+        "cachedInputTokens": null,
+        "outputTokens": 4,
+        "reasoningOutputTokens": null
+      }
+    }
+  ],
+  "quotaSnapshots": [
+    {
+      "pool": "codex",
+      "plan": "pro",
+      "window": {
+        "minutes": 300,
+        "slot": "primary",
+        "policy": "unknown"
+      },
+      "observedAt": "2026-11-25T08:00:00.000Z",
+      "resetsAt": "2026-11-25T13:00:00.000Z",
+      "usedPercent": 3.25
+    },
+    {
+      "pool": "codex",
+      "plan": "pro",
+      "window": {
+        "minutes": 10080,
+        "slot": "secondary",
+        "policy": "unknown"
+      },
+      "observedAt": "2026-11-22T16:00:00.000Z",
+      "resetsAt": "2026-11-30T00:00:00.000Z",
+      "usedPercent": 62.5
+    },
+    {
+      "pool": "premium",
+      "plan": "pro",
+      "window": {
+        "minutes": 300,
+        "slot": "primary",
+        "policy": "fixed"
+      },
+      "observedAt": "2026-11-26T08:00:00.000Z",
+      "resetsAt": "2026-11-26T13:00:00.000Z",
+      "usedPercent": 18.5
+    }
+  ],
+  "coverage": {
+    "scope": "local_codex_jsonl",
+    "status": "partial",
+    "events": {
+      "lastUsage": 3,
+      "cumulativeDelta": 1,
+      "unattributed": 1
+    },
+    "reasons": {
+      "missingBaseline": 0,
+      "crossWeek": 1,
+      "counterReset": 0,
+      "readGap": 0,
+      "missingTotal": 0,
+      "invalidTimestamp": 0,
+      "outOfOrder": 0,
+      "counterMismatch": 0,
+      "estimatedUsage": 0
+    },
+    "read": {
+      "filesRead": 2,
+      "duplicateFiles": 1,
+      "malformedLines": 0,
+      "fileErrors": 0,
+      "directoryErrors": 0
+    },
+    "unknownQuotaPools": 1
+  }
+}

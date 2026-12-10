@@ -5,8 +5,8 @@
 //   1. Antigravity language_server RPC `GetUserStatus.clientModelConfigs` (the live model list)
 //   2. Model names observed in session transcripts (Claude / Antigravity / Codex)
 //
-// Pricing for models missing from MODEL_PRICING is resolved in this order:
-//   data/model_overrides.json  >  inherit from the closest known sibling (same provider + major version)  >  default
+// Manual overrides apply to built-in models and models discovered at runtime.
+// Discovered models without a price inherit from a known sibling when available.
 //
 // Files (all under data/, git-ignored):
 //   discovered_models.json  - auto-generated registry (do not edit)
@@ -19,6 +19,7 @@ import path from 'node:path';
 const DATA_DIR = path.resolve(import.meta.dirname, '..', 'data');
 const REGISTRY_FILE = path.join(DATA_DIR, 'discovered_models.json');
 const OVERRIDES_FILE = path.join(DATA_DIR, 'model_overrides.json');
+const NO_OVERRIDES = Object.freeze({});
 
 const EFFORT_RE = /\b(ultra|max|xhigh|high|medium|low|minimal)\b/i;
 const SEEN_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
@@ -87,8 +88,18 @@ export function loadRegistry() {
 }
 
 export function loadOverrides() {
-  const o = readJsonCached(OVERRIDES_FILE, {});
-  return o && typeof o === 'object' ? o : {};
+  const o = readJsonCached(OVERRIDES_FILE, NO_OVERRIDES);
+  return o && typeof o === 'object' && !Array.isArray(o) ? o : NO_OVERRIDES;
+}
+
+export function findModelOverride(rawModel, overrides, key = null) {
+  const raw = String(rawModel || '').trim().toLowerCase();
+  for (const candidate of [raw, key, slugifyModel(raw)]) {
+    if (!candidate || !Object.hasOwn(overrides, candidate)) continue;
+    const override = overrides[candidate];
+    if (override && typeof override === 'object' && !Array.isArray(override)) return override;
+  }
+  return null;
 }
 
 function stripQuota(cfg) {
@@ -226,13 +237,12 @@ function findSiblingKey(slug, knownKeys) {
  * is a known MODEL_PRICING key (or null). The caller (pricing.mjs) merges real rates, so
  * time-based rules of the sibling (e.g. Argon intro -> standard) keep applying.
  */
-export function resolveUnknownModel(rawModel, knownKeys = []) {
+export function resolveUnknownModel(rawModel, knownKeys = [], overrides = loadOverrides()) {
   const raw = String(rawModel || '').trim();
   const slug = slugifyModel(raw);
   if (!slug) return null;
   const effort = detectEffort(raw);
-  const overrides = loadOverrides();
-  const ov = overrides[slug] || overrides[raw.toLowerCase()] || null;
+  const ov = findModelOverride(raw, overrides);
 
   const inheritFrom =
     (ov?.inheritFrom && knownKeys.includes(ov.inheritFrom) ? ov.inheritFrom : null) ||
@@ -251,19 +261,21 @@ export function resolveUnknownModel(rawModel, knownKeys = []) {
 }
 
 /** Summary used by CLI / snapshot: every discovered model and how it is priced. */
-export function describeRegistry(knownKeys = [], knownModelFor = () => false) {
+export function describeRegistry(knownKeys = [], knownModelFor = () => false, normalizeModel = () => null) {
   const reg = loadRegistry();
+  const overrides = loadOverrides();
   const rows = Object.values(reg.models).map(e => {
     const probe = e.rawName || e.id;
     const known = knownModelFor(probe);
-    const r = known ? null : resolveUnknownModel(probe, knownKeys);
+    const override = findModelOverride(probe, overrides, normalizeModel(probe));
+    const r = known ? null : resolveUnknownModel(probe, knownKeys, overrides);
     return {
       id: e.id,
       label: e.label,
       provider: e.provider,
       source: e.source,
       firstSeen: e.firstSeen,
-      pricing: known ? 'builtin' : r?.source || 'default',
+      pricing: override ? 'override' : known ? 'builtin' : r?.source || 'default',
       inheritFrom: r?.inheritFrom || null
     };
   });

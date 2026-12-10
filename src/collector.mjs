@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
 import * as staticPricing from './pricing.mjs';
 import {
   SUBSCRIPTION_PLANS,
@@ -13,24 +14,28 @@ import {
   resolveGptPlanKey as staticResolveGptPlanKey,
   getGptPlanMeta as staticGetGptPlanMeta
 } from './pricing.mjs';
-import { syncRpcModels, noteSeenModels, describeRegistry } from './model-registry.mjs';
+import { syncRpcModels, noteSeenModels, describeRegistry, loadOverrides } from './model-registry.mjs';
 
 const execFileAsync = promisify(execFile);
 
 const PRICING_MODULE_PATH = path.resolve(import.meta.dirname, 'pricing.mjs');
 let activePricing = staticPricing;
 let lastPricingMtimeMs = 0;
+let activeOverrides = {};
+let activeOverrideSig = null;
 
 // Incremental file parse cache: filePath -> { mtimeMs, size, pricingVersion, ..., data }
 let ENGINE_VERSION = staticPricing.PRICING_VERSION;
 const CLAUDE_PARSER_VERSION = 5;
 const CODEX_PARSER_VERSION = 10;
+const CODEX_ROLLOUT_PARSER_VERSION = 12;
 const AGY_PARSER_VERSION = 8;
 const GPT_WEEKLY_WINDOW_THRESHOLD_SEC = 24 * 3600;
 const fileCache = new Map();
 const logFileCache = new Map();
 const dirtyCacheKeys = new Set();
 const dirtyLogKeys = new Set();
+let parsedDataRevision = 0;
 let diskCacheLoaded = false;
 let cacheDb = null;
 
@@ -46,7 +51,19 @@ async function refreshPricingModule() {
 }
 
 function calculateTurnCost(turn) {
-  return activePricing.calculateTurnCost(turn);
+  return {
+    ...activePricing.calculateTurnCost(turn, activeOverrides),
+    _pricedOverrideSig: activeOverrideSig
+  };
+}
+
+function refreshPricingOverrides() {
+  const overrides = loadOverrides();
+  if (overrides === activeOverrides) return;
+  activeOverrides = overrides;
+  activeOverrideSig = Object.keys(overrides).length
+    ? createHash('sha256').update(JSON.stringify(overrides)).digest('hex').slice(0, 24)
+    : null;
 }
 
 function resolveGptPlanKey(rawPlanType, planDisplayName = null) {
@@ -260,11 +277,13 @@ function setFileCacheEntry(key, entry) {
   hydrateSessionData(entry.data, entry.pricingVersion || ENGINE_VERSION);
   fileCache.set(key, entry);
   dirtyCacheKeys.add(key);
+  parsedDataRevision += 1;
 }
 
 function setLogCacheEntry(logPath, entry) {
   logFileCache.set(logPath, entry);
   dirtyLogKeys.add(logPath);
+  parsedDataRevision += 1;
 }
 
 function ensureDiskCacheLoaded() {
@@ -430,6 +449,12 @@ export function saveUserSettings(patch) {
   return updated;
 }
 
+function resolveGptObservedPlanKey(rawPlanType, planDisplayName = null) {
+  const rawKey = resolveGptPlanKey(rawPlanType);
+  // A generic Business plan can be refined by its workspace display name.
+  return rawKey && rawKey !== 'team' ? rawKey : resolveGptPlanKey(rawPlanType, planDisplayName);
+}
+
 function normalizeGptLiveQuotaEntry(entry) {
   if (!entry || typeof entry !== 'object') return entry;
   const out = { ...entry };
@@ -443,8 +468,19 @@ function normalizeGptLiveQuotaEntry(entry) {
     out.fiveHour = null;
     out.hasFiveHourWindow = false;
   }
-  if (!out.planId && (out.planType || out.planDisplayName)) {
-    out.planId = resolveGptPlanKey(out.planType, out.planDisplayName) || out.planType || null;
+  const observedPlanId = resolveGptObservedPlanKey(out.planType, out.planDisplayName);
+  if (out.source === 'codex_wham_api' && observedPlanId) {
+    if (resolveGptPlanKey(out.planType, out.planDisplayName) !== observedPlanId) {
+      out.planDisplayName = null;
+      out.workspaceName = null;
+      out.billingPeriod = null;
+    }
+    if (out.planId !== observedPlanId) {
+      out.planId = observedPlanId;
+      out.profileKey = null;
+    }
+  } else if (!out.planId && (out.planType || out.planDisplayName)) {
+    out.planId = observedPlanId || out.planType || null;
   }
   if (!out.profileKey && (out.accountId || out.planId)) {
     const pid = out.planId || 'plus';
@@ -464,10 +500,15 @@ export function loadLiveQuota() {
   try {
     if (fs.existsSync(LIVE_QUOTA_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(LIVE_QUOTA_FILE, 'utf8'));
-      const gptProfiles =
-        parsed.gptProfiles && typeof parsed.gptProfiles === 'object' ? { ...parsed.gptProfiles } : {};
-      for (const [k, v] of Object.entries(gptProfiles)) {
-        gptProfiles[k] = normalizeGptLiveQuotaEntry(v);
+      const gptProfiles = {};
+      for (const [key, entry] of Object.entries(parsed.gptProfiles || {})) {
+        const profile = normalizeGptLiveQuotaEntry(entry);
+        if (!profile) continue;
+        const profileKey = profile.profileKey || key;
+        const previous = gptProfiles[profileKey];
+        if (!previous || (profile.syncedAt || profile.updatedAt || '') >= (previous.syncedAt || previous.updatedAt || '')) {
+          gptProfiles[profileKey] = profile;
+        }
       }
       return {
         claude: null,
@@ -678,6 +719,11 @@ export function loadQuotaHistory() {
   return empty;
 }
 
+function sameQuotaHistoryProfile(previous, next) {
+  return (!previous.accountId || !next.accountId || previous.accountId === next.accountId) &&
+    (!previous.planId || !next.planId || previous.planId === next.planId);
+}
+
 function upsertQuotaHistoryBucket(list, entry) {
   if (!entry || !entry.resetsAt || typeof entry.usedPercentage !== 'number') return false;
   const resetMs = parseResetTimestampMs(entry.resetsAt);
@@ -691,6 +737,7 @@ function upsertQuotaHistoryBucket(list, entry) {
   if (!existing && !isArchiveEntry) {
     existing = list.find(item => {
       if (item.isResetArchive) return false;
+      if (!sameQuotaHistoryProfile(item, entry)) return false;
       const itemResetMs = parseResetTimestampMs(item.resetsAt);
       return !Number.isNaN(itemResetMs) && Math.abs(itemResetMs - resetMs) <= CLUSTER_TOLERANCE_MS_CONST;
     });
@@ -698,7 +745,9 @@ function upsertQuotaHistoryBucket(list, entry) {
 
   // Merge sliding 0% idle window instead of appending duplicate 0% entries
   if (!existing && !isArchiveEntry && Number(entry.usedPercentage || 0) === 0) {
-    const lastOpen = [...list].reverse().find(item => !item.isResetArchive && !item.resetMode);
+    const lastOpen = [...list].reverse().find(item =>
+      !item.isResetArchive && !item.resetMode && sameQuotaHistoryProfile(item, entry)
+    );
     if (lastOpen && Number(lastOpen.usedPercentage || 0) === 0) {
       const lastResetMs = parseResetTimestampMs(lastOpen.resetsAt);
       if (!Number.isNaN(lastResetMs) && Math.abs(resetMs - lastResetMs) < 6.5 * 24 * 3600 * 1000) {
@@ -3201,12 +3250,13 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
     cached.mtimeMs === stat.mtimeMs &&
     cached.size === stat.size &&
     cached.pricingVersion === ENGINE_VERSION &&
-    cached.codexParserVersion === CODEX_PARSER_VERSION
+    cached.codexParserVersion === CODEX_ROLLOUT_PARSER_VERSION
   ) {
     return cached.data;
   }
 
   let sessionId = path.basename(filePath, '.jsonl').replace(/^rollout-[^-]+-/, '');
+  let codexClient = null;
   let cwd = '';
   let activeModel = fallbackDefaults.model || 'gpt-6.2-sol';
   let activeEffort = fallbackDefaults.effort || '';
@@ -3246,17 +3296,22 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
 
       if (obj.type === 'session_meta' && obj.payload) {
         if (obj.payload.id) sessionId = obj.payload.id;
+        const originator = obj.payload.originator;
+        if (originator === 'Codex Desktop' || originator === 'codex_work_desktop') codexClient = 'desktop';
+        if (originator === 'codex-tui' || obj.payload.source === 'cli') codexClient ||= 'cli';
         if (obj.payload.cwd && !cwd) cwd = obj.payload.cwd;
         if (obj.payload.model) activeModel = obj.payload.model;
-        if (obj.payload.service_tier) activeServiceTier = obj.payload.service_tier;
+        if (Object.hasOwn(obj.payload, 'service_tier')) {
+          activeServiceTier = obj.payload.service_tier || 'default';
+        }
       } else if (obj.type === 'turn_context' && obj.payload) {
         if (obj.payload.cwd && !cwd) cwd = obj.payload.cwd;
         if (obj.payload.model) activeModel = obj.payload.model;
         if (obj.payload.effort || obj.payload.reasoning_effort) {
           activeEffort = obj.payload.effort || obj.payload.reasoning_effort;
         }
-        if (obj.payload.service_tier) {
-          activeServiceTier = obj.payload.service_tier;
+        if (Object.hasOwn(obj.payload, 'service_tier')) {
+          activeServiceTier = obj.payload.service_tier || 'default';
         }
         if (!Number.isNaN(tsMs)) lastTurnStartMs = tsMs;
       } else if (obj.type === 'response_item' && obj.payload) {
@@ -3283,7 +3338,9 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
           if (ts.effort || ts.reasoning_effort) {
             activeEffort = ts.effort || ts.reasoning_effort;
           }
-          if (ts.service_tier) activeServiceTier = ts.service_tier;
+          if (Object.hasOwn(ts, 'service_tier')) {
+            activeServiceTier = ts.service_tier || 'default';
+          }
         }
         if (p.type === 'user_message' && p.message) {
           if (!firstUserPrompt) firstUserPrompt = cleanUserPreview(p.message);
@@ -3310,7 +3367,7 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
           const hasValidSecondary = rl.secondary && typeof rl.secondary.used_percent === 'number';
           const isCodexBucket = !rl.limit_id || rl.limit_id === 'codex';
           // Avoid letting secondary/empty buckets (e.g. limit_id: "premium" with null windows) overwrite valid codex limits
-          if (hasValid5h || hasValid7d || hasValidPrimary || hasValidSecondary) {
+          if (isCodexBucket && (hasValid5h || hasValid7d || hasValidPrimary || hasValidSecondary)) {
             const prev = latestRateLimits || {};
             const samePlan = !prev.planId || !rlPlanId || prev.planId === rlPlanId;
             latestRateLimits = {
@@ -3362,9 +3419,12 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
             const curIn = Number(totalUsage.input_tokens || 0);
             const curCached = Number(totalUsage.cached_input_tokens || 0);
             const curCacheWrite = Number(totalUsage.cache_write_input_tokens || 0);
-            const curOut = Number(totalUsage.output_tokens || 0);
+            let curOut = Number(totalUsage.output_tokens || 0);
             const curReas = Number(totalUsage.reasoning_output_tokens || 0);
             const curTot = Number(totalUsage.total_tokens || curIn + curOut);
+            if (p.info.last_usage_includes_reasoning === false && curIn + curOut + curReas === curTot) {
+              curOut += curReas;
+            }
             // Skip duplicate or non-increasing cumulative snapshots
             if (curTot <= prevTotalTokens) continue;
             const deltaIn = Math.max(0, curIn - prevInputTokens);
@@ -3373,9 +3433,6 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
             inputTokens = Math.max(0, deltaIn - cacheReadTokens - cacheCreationTokens);
             outputTokens = Math.max(0, curOut - prevOutputTokens);
             thinkingTokens = Math.max(0, curReas - prevReasoningTokens);
-            if (p.info.last_usage_includes_reasoning === false && thinkingTokens > 0 && curIn + curOut + curReas === curTot) {
-              outputTokens += thinkingTokens;
-            }
             prevInputTokens = curIn;
             prevCachedTokens = curCached;
             prevCacheWriteTokens = curCacheWrite;
@@ -3476,6 +3533,7 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
     lastTimestamp: lastTimestamp || new Date(stat.mtimeMs).toISOString(),
     planType: activePlanType,
     planId: activePlanId,
+    codexClient,
     latestRateLimits,
     turns
   };
@@ -3484,7 +3542,7 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
     mtimeMs: stat.mtimeMs,
     size: stat.size,
     pricingVersion: ENGINE_VERSION,
-    codexParserVersion: CODEX_PARSER_VERSION,
+    codexParserVersion: CODEX_ROLLOUT_PARSER_VERSION,
     data
   });
   return data;
@@ -3536,7 +3594,10 @@ function scanAllGptSessions({ force = false } = {}) {
             const stat = fs.statSync(full);
             const parsed = parseCodexRolloutJsonl(full, stat, rolloutFallback);
             if (parsed.sessionId) seenRolloutSessionIds.add(parsed.sessionId);
-            if (parsed.turns.length > 0) {
+            const previous = sessionMap.get(parsed.sessionId);
+            // A shorter archived copy can coexist with a live rollout for the same session.
+            if (parsed.turns.length > (previous?.turns.length ?? 0) ||
+                (previous && parsed.turns.length === previous.turns.length && parsed.lastTimestamp > previous.lastTimestamp)) {
               sessionMap.set(parsed.sessionId, parsed);
             }
           } catch {}
@@ -4200,9 +4261,10 @@ async function fetchCodexOfficialQuota({ force = false } = {}) {
       const effectiveAccountId = data.account_id || accountId || null;
 
       // Wait briefly (max 800ms) for parallel accounts/check; fall back to cached/disk metadata so WHAM save is never blocked
-      const prevDiskGpt = loadLiveQuota()?.gpt || null;
-      const resolvedMeta = (await raceWithBudget(metaPromise, 800)) || cachedCodexAccountMeta.meta || null;
-      const samePrevAcct = prevDiskGpt && (!effectiveAccountId || prevDiskGpt.accountId === effectiveAccountId);
+      const metadata = await raceWithBudget(metaPromise, 800);
+      const resolvedMeta = effectiveAccountId && accountId === effectiveAccountId
+        ? metadata || (cachedCodexAccountMeta.accountId === effectiveAccountId ? cachedCodexAccountMeta.meta : null)
+        : null;
 
       const toWindowObj = (win, fallbackSeconds) => {
         if (!win || typeof win.used_percent !== 'number') return null;
@@ -4225,13 +4287,16 @@ async function fetchCodexOfficialQuota({ force = false } = {}) {
       const fiveHourObj = toWindowObj(classified.fiveHour, 18000);
       const sevenDayObj = toWindowObj(classified.sevenDay, 604800);
       const rawPlanType = data.plan_type ? String(data.plan_type).toLowerCase() : authInfo?.planType || null;
+      const prevDiskGpt = loadLiveQuota()?.gpt || null;
+      const samePrevAcct = effectiveAccountId && prevDiskGpt?.accountId === effectiveAccountId &&
+        (!rawPlanType || prevDiskGpt.planType === rawPlanType);
       const planDisplayName =
         resolvedMeta?.planDisplayName || (samePrevAcct ? prevDiskGpt.planDisplayName : null) || null;
       const workspaceName =
         resolvedMeta?.workspaceName || (samePrevAcct ? prevDiskGpt.workspaceName : null) || null;
       const billingPeriod =
         resolvedMeta?.billingPeriod || (samePrevAcct ? prevDiskGpt.billingPeriod : null) || null;
-      const planId = resolveGptPlanKey(rawPlanType, planDisplayName) || rawPlanType || 'plus';
+      const planId = resolveGptObservedPlanKey(rawPlanType, planDisplayName) || rawPlanType || 'plus';
       const email = data.email || authInfo?.email || null;
       const profileKey = effectiveAccountId
         ? `${effectiveAccountId}:${planId}`
@@ -6663,6 +6728,87 @@ function computeAntigravityQuota(allTurns, settings, liveQuotaEntry, quotaHistor
   };
 }
 
+function matchGptSessionQuota(profile, profiles, samples) {
+  const planId = profile.planId;
+  const samePlanProfiles = profiles.filter(p => p.planId === planId);
+  const resetMs = parseResetTimestampMs(profile.sevenDay?.resetsAt);
+  if (!Number.isFinite(resetMs) || samePlanProfiles.some(p =>
+    p.profileKey !== profile.profileKey && parseResetTimestampMs(p.sevenDay?.resetsAt) === resetMs
+  )) return null;
+
+  const samePlanSamples = samples.filter(s => s.planId === planId && Number.isFinite(parseResetTimestampMs(s.resets_at)));
+  const matching = samePlanSamples.filter(s => parseResetTimestampMs(s.resets_at) === resetMs);
+  const latestMatch = matching.reduce((latest, s) => !latest || s._ts > latest._ts ? s : latest, null);
+  if (!latestMatch) return null;
+
+  // Follow a new weekly window when both the stored account and the observed client are unambiguous.
+  const clients = new Set(samePlanSamples.map(s => s.codexClient).filter(Boolean));
+  const canFollowClient = samePlanProfiles.length === 1 && latestMatch.codexClient && clients.size === 1;
+  return canFollowClient
+    ? samePlanSamples.reduce((latest, s) =>
+        s.codexClient === latestMatch.codexClient && s._ts > latest._ts ? s : latest, latestMatch)
+    : latestMatch;
+}
+
+function gptProfileWindow(saved, observed, savedObservedAt = null) {
+  const savedAt = parseResetTimestampMs(saved?.asOf || savedObservedAt);
+  const useSession = typeof observed?.used_percent === 'number' &&
+    (!Number.isFinite(savedAt) || Date.parse(observed._ts) > savedAt);
+  const window = useSession ? {
+    usedPercentage: observed.used_percent,
+    windowSeconds: observed.window_minutes * 60,
+    resetsAt: parseResetTimestampMs(observed.resets_at),
+    asOf: observed._ts
+  } : saved;
+  if (typeof window?.usedPercentage !== 'number') return null;
+  const resetMs = parseResetTimestampMs(window.resetsAt);
+  return {
+    ...window,
+    resetsAt: Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : null,
+    asOf: window.asOf || savedObservedAt,
+    remainingPercentage: Number(Math.max(0, 100 - window.usedPercentage).toFixed(1))
+  };
+}
+
+function buildGptProfileWeek(profile, sortedTurns, historyRecords, sessionSamples, nowMs) {
+  const window = profile.sevenDay;
+  const resetsAtMs = parseResetTimestampMs(window?.resetsAt);
+  if (!Number.isFinite(resetsAtMs)) return window;
+
+  const cycleStartMs = resetsAtMs - (window.windowSeconds || 604800) * 1000;
+  const officialHistory = historyRecords.filter(r => r.profileKey === profile.profileKey);
+  if (profile.usageAttributed && profile.codexClient) {
+    for (const sample of sessionSamples) {
+      if (sample.planId !== profile.planId || sample.codexClient !== profile.codexClient) continue;
+      officialHistory.push({ resetsAt: sample.resets_at, usedPercentage: sample.used_percent, source: 'Codex 会话记录' });
+    }
+  }
+  const { fiveHourBudgetUsd, sevenDayBudgetUsd } = profile;
+  const stats = sumTurnMetrics(sortedTurns.filter(t => t.ts >= cycleStartMs - 45_000 && t.ts < resetsAtMs));
+  return {
+    ...stats,
+    ...window,
+    cycleStartAt: new Date(cycleStartMs).toISOString(),
+    dailyBreakdown: profile.usageAttributed ? buildWeeklyDailyBreakdown({
+      sortedTurns: sortedTurns.filter(t => t.ts < resetsAtMs),
+      cycle7dStartMs: cycleStartMs,
+      sevenDayResetsAtMs: resetsAtMs,
+      sevenDayUsedPct: window.usedPercentage,
+      sevenDayBudgetUsd,
+      fiveHourBudgetUsd,
+      nowMs
+    }) : null,
+    weeklyHistory: buildWeeklyHistoryCycles({
+      sortedTurns,
+      currentCycleStartMs: cycleStartMs,
+      sevenDayBudgetUsd,
+      fiveHourBudgetUsd,
+      officialPastCycles: historyRecordsToOfficialPastCycles(officialHistory, 'Codex 官方周期记录'),
+      nowMs
+    })
+  };
+}
+
 function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, latestRolloutRateLimits = null, gptHistoryInputs = {}) {
   const nowMs = Date.now();
   const FIVE_H_MS = 5 * 3600 * 1000;
@@ -6681,6 +6827,10 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
   const planCatalog = (activePricing.SUBSCRIPTION_PLANS || SUBSCRIPTION_PLANS).gpt;
   const rolloutPlanProfiles = gptHistoryInputs.rolloutPlanProfiles || {};
   const gptProfiles = gptHistoryInputs.gptProfiles || {};
+  const sessionSamples = gptHistoryInputs.rolloutSecondaries || [];
+  const savedProfiles = Object.values(normLive?.profileKey
+    ? { ...gptProfiles, [normLive.profileKey]: normLive }
+    : gptProfiles).filter(Boolean);
 
   // Auto-detect active GPT plan: live WHAM > Codex auth.json JWT > latest rollout > fallback
   const detectedRawPlanType =
@@ -6690,7 +6840,7 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     null;
   const detectedDisplayName = normLive?.planDisplayName || null;
   const detectedBillingPeriod = normLive?.billingPeriod || null;
-  const autoPlanKey = resolveGptPlanKey(detectedRawPlanType, detectedDisplayName);
+  const autoPlanKey = resolveGptObservedPlanKey(detectedRawPlanType, detectedDisplayName);
 
   const isManualOverride = Boolean(
     settings.gptPlanManual === true &&
@@ -6716,8 +6866,16 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     (activeAccountId ? `${activeAccountId}:${plan.id}` : `${activeEmail || 'local'}:${plan.id}`);
 
   // Active-plan rollout limits (never let a different plan's rollout limits bleed into the current plan)
-  const activeRollout =
-    latestRolloutRateLimits && (!latestRolloutRateLimits.planId || latestRolloutRateLimits.planId === plan.id)
+  const activeSample = normLive?.sevenDay?.resetsAt && matchGptSessionQuota(normLive, savedProfiles, sessionSamples);
+  const activeRollout = normLive?.sevenDay?.resetsAt
+    ? activeSample && {
+        planId: activeSample.planId,
+        planType: activeSample.planType,
+        hasFiveHourWindow: activeSample.hasFiveHourWindow,
+        sevenDay: activeSample,
+        fiveHour: activeSample.fiveHour
+      }
+    : latestRolloutRateLimits && (!latestRolloutRateLimits.planId || latestRolloutRateLimits.planId === plan.id)
       ? latestRolloutRateLimits
       : rolloutPlanProfiles[plan.id]
       ? {
@@ -6823,7 +6981,7 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     const live5hIsFresher =
       Number.isNaN(rollout5hTsMs) ||
       (!Number.isNaN(live5hAsOfMs) && live5hAsOfMs >= rollout5hTsMs - 2000);
-    if (live5h && (fiveHourUsedPct === null || (!same5hWindow && isWhamApi) || live5hIsFresher)) {
+    if (live5h && (fiveHourUsedPct === null || (!same5hWindow && isWhamApi && !activeSample) || live5hIsFresher)) {
       fiveHourResetsAtMs = live5h.resetsAtMs;
       cycle5hStartMs = live5h.cycleStartMs;
       if (live5h.usedPct !== null) {
@@ -6856,7 +7014,7 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
   const live7dIsFresher =
     Number.isNaN(rollout7dTsMs) ||
     (!Number.isNaN(live7dAsOfMs) && live7dAsOfMs >= rollout7dTsMs - 2000);
-  if (live7d && (base7dUsedPct === null || (!same7dWindow && isWhamApi) || live7dIsFresher)) {
+  if (live7d && (base7dUsedPct === null || (!same7dWindow && isWhamApi && !activeSample) || live7dIsFresher)) {
     base7dResetsAtMs = live7d.resetsAtMs;
     base7dStartMs = live7d.cycleStartMs;
     base7dWindowMs = live7dWinMs;
@@ -6890,7 +7048,8 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
 
   // Filter turns belonging to active plan for current-cycle spend & calibration (isolates multi-plan switching)
   const hasAnyPlanTaggedTurns = sortedTurns.some(t => Boolean(t.planId));
-  const activePlanTurns = hasAnyPlanTaggedTurns
+  const activePlanIsAmbiguous = savedProfiles.filter(p => p.planId === plan.id).length > 1;
+  const activePlanTurns = activePlanIsAmbiguous ? [] : hasAnyPlanTaggedTurns
     ? sortedTurns.filter(t => !t.planId || t.planId === plan.id)
     : sortedTurns;
 
@@ -7017,7 +7176,7 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
         isResetArchive: false,
         resetMode: 'natural',
         resetSource: 'official',
-        planId: normLive.planId || plan.id,
+      planId: normLive.planId || plan.id,
         planType: normLive.planType || null,
         planDisplayName: normLive.planDisplayName || null
       });
@@ -7088,55 +7247,26 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
   const ensurePlanEntry = (pid, rawType = null, dispName = null, extra = {}) => {
     const meta = getGptPlanMeta(pid, rawType, dispName, extra.billingPeriod || null);
     const key = extra.profileKey || (extra.accountId ? `${extra.accountId}:${meta.id}` : `plan:${meta.id}`);
-    // Merge by planId if an earlier entry had no accountId
-    let existingKey = planMap.has(key) ? key : null;
-    if (!existingKey) {
-      for (const [k, v] of planMap.entries()) {
-        if (v.planId === meta.id && (!v.accountId || !extra.accountId || v.accountId === extra.accountId)) {
-          existingKey = k;
-          break;
-        }
-      }
-    }
-    if (!existingKey) {
-      planMap.set(key, {
-        profileKey: key,
-        planId: meta.id,
-        planName: meta.name,
-        shortName: formatGptShortPlanName(meta.name, meta.id),
-        rawPlanType: rawType || meta.id,
-        planDisplayName: dispName || null,
-        accountId: extra.accountId || null,
-        email: extra.email || null,
-        workspaceName: extra.workspaceName || null,
-        isActive: Boolean(extra.isActive),
-        hasFiveHourLimit: extra.hasFiveHourLimit !== undefined ? Boolean(extra.hasFiveHourLimit) : meta.hasFiveHourLimit !== false,
-        monthlyPriceUsd: meta.monthlyPriceUsd,
-        fiveHourBudgetUsd: meta.fiveHourBudgetUsd,
-        sevenDayBudgetUsd: meta.sevenDayBudgetUsd,
-        fiveHour: extra.fiveHour || null,
-        sevenDay: extra.sevenDay || null,
-        thirtyDayCostUsd: 0,
-        thirtyDayTurns: 0,
-        thirtyDayTokens: 0,
-        lastActiveAt: extra.lastActiveAt || null
-      });
-      return planMap.get(key);
-    }
-    const target = planMap.get(existingKey);
-    if (extra.isActive) target.isActive = true;
-    if (extra.accountId && !target.accountId) target.accountId = extra.accountId;
-    if (extra.email && !target.email) target.email = extra.email;
-    if (extra.workspaceName && !target.workspaceName) target.workspaceName = extra.workspaceName;
-    if (dispName && !target.planDisplayName) target.planDisplayName = dispName;
-    if (rawType && (!target.rawPlanType || target.rawPlanType === target.planId)) target.rawPlanType = rawType;
-    if (extra.hasFiveHourLimit !== undefined) target.hasFiveHourLimit = Boolean(extra.hasFiveHourLimit);
-    if (extra.fiveHour && !target.fiveHour) target.fiveHour = extra.fiveHour;
-    if (extra.sevenDay && !target.sevenDay) target.sevenDay = extra.sevenDay;
-    if (extra.lastActiveAt && (!target.lastActiveAt || extra.lastActiveAt > target.lastActiveAt)) {
-      target.lastActiveAt = extra.lastActiveAt;
-    }
-    return target;
+    planMap.set(key, {
+      profileKey: key,
+      planId: meta.id,
+      planName: meta.name,
+      shortName: formatGptShortPlanName(meta.name, meta.id),
+      rawPlanType: rawType || meta.id,
+      planDisplayName: dispName || null,
+      accountId: extra.accountId || null,
+      email: extra.email || null,
+      workspaceName: extra.workspaceName || null,
+      isActive: Boolean(extra.isActive),
+      codexClient: extra.codexClient || null,
+      quotaSource: extra.quotaSource || 'snapshot',
+      quotaObservedAt: extra.quotaObservedAt || null,
+      hasFiveHourLimit: extra.hasFiveHourLimit !== undefined ? Boolean(extra.hasFiveHourLimit) : meta.hasFiveHourLimit !== false,
+      monthlyPriceUsd: meta.monthlyPriceUsd,
+      fiveHour: extra.fiveHour || null,
+      sevenDay: extra.sevenDay || null,
+      lastActiveAt: extra.lastActiveAt || null
+    });
   };
 
   // 1) Active plan entry (live)
@@ -7147,6 +7277,9 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     workspaceName: activeWorkspaceName,
     billingPeriod: detectedBillingPeriod,
     isActive: true,
+    codexClient: activeSample?.codexClient,
+    quotaSource: isOfficialLiveQuota ? 'official' : 'estimated',
+    quotaObservedAt: Number.isFinite(base7dAsOfMs) ? new Date(base7dAsOfMs).toISOString() : null,
     hasFiveHourLimit,
     fiveHour: {
       supported: hasFiveHourLimit,
@@ -7160,6 +7293,7 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     sevenDay: {
       usedPercentage: Number(sevenDayUsedPct.toFixed(1)),
       remainingPercentage: Number(Math.max(0, 100 - sevenDayUsedPct).toFixed(1)),
+      windowSeconds: base7dWindowMs / 1000,
       resetsAt: sevenDayResetsAtMs ? new Date(sevenDayResetsAtMs).toISOString() : null,
       costUsd: Number(stats7d.costUsd.toFixed(2)),
       turns: stats7d.turns,
@@ -7168,35 +7302,30 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     lastActiveAt: normLive?.syncedAt || normLive?.updatedAt || new Date(nowMs).toISOString()
   });
 
-  // 2) Saved WHAM profiles from previous logins/plans
-  for (const [pKey, prof] of Object.entries(gptProfiles)) {
-    if (!prof || typeof prof !== 'object') continue;
+  // 2) Saved accounts, updated by matching rate limits from their Codex sessions.
+  for (const prof of savedProfiles) {
+    if (prof.profileKey === activeProfileKey) continue;
     const pid = prof.planId || resolveGptPlanKey(prof.planType, prof.planDisplayName);
     if (!pid) continue;
-    const profHas5h = prof.hasFiveHourWindow !== undefined ? Boolean(prof.hasFiveHourWindow) : getGptPlanMeta(pid).hasFiveHourLimit !== false;
+    const sample = matchGptSessionQuota({ ...prof, planId: pid }, savedProfiles, sessionSamples);
+    const savedAt = prof.syncedAt || prof.updatedAt;
+    const sevenDay = gptProfileWindow(prof.sevenDay, sample, savedAt);
+    const observedInSession = Boolean(sample && sevenDay?.asOf === sample._ts &&
+      parseResetTimestampMs(sevenDay.resetsAt) > nowMs);
+    const profHas5h = Boolean(sample?.fiveHour) ||
+      (prof.hasFiveHourWindow ?? (getGptPlanMeta(pid).hasFiveHourLimit !== false));
     ensurePlanEntry(pid, prof.planType, prof.planDisplayName, {
-      profileKey: pKey,
+      profileKey: prof.profileKey,
       accountId: prof.accountId || null,
       email: prof.email || null,
       workspaceName: prof.workspaceName || null,
       billingPeriod: prof.billingPeriod || null,
-      isActive: pKey === activeProfileKey,
+      codexClient: sample?.codexClient,
+      quotaSource: observedInSession ? 'session' : 'snapshot',
+      quotaObservedAt: sevenDay?.asOf || savedAt,
       hasFiveHourLimit: profHas5h,
-      fiveHour: prof.fiveHour
-        ? {
-            supported: profHas5h,
-            usedPercentage: Number(prof.fiveHour.usedPercentage ?? 0),
-            remainingPercentage: Number(Math.max(0, 100 - Number(prof.fiveHour.usedPercentage ?? 0)).toFixed(1)),
-            resetsAt: prof.fiveHour.resetsAt || null
-          }
-        : null,
-      sevenDay: prof.sevenDay
-        ? {
-            usedPercentage: Number(prof.sevenDay.usedPercentage ?? 0),
-            remainingPercentage: Number(Math.max(0, 100 - Number(prof.sevenDay.usedPercentage ?? 0)).toFixed(1)),
-            resetsAt: prof.sevenDay.resetsAt || null
-          }
-        : null,
+      fiveHour: profHas5h ? gptProfileWindow(prof.fiveHour, sample?.fiveHour, savedAt) : null,
+      sevenDay,
       lastActiveAt: prof.syncedAt || prof.updatedAt || null
     });
   }
@@ -7204,47 +7333,34 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
   // 3) Rollout-observed plans (e.g., historical Plus sessions before switching to Business Premium)
   for (const [pid, rp] of Object.entries(rolloutPlanProfiles)) {
     if (!pid || !rp) continue;
+    if ([...planMap.values()].some(p => p.planId === pid)) continue;
     const r5h = rp.latestFiveHour;
     const r7d = rp.latestSevenDay;
-    const r5hResetMs = r5h?.resets_at ? parseResetTimestampMs(r5h.resets_at) : NaN;
     const r7dResetMs = r7d?.resets_at ? parseResetTimestampMs(r7d.resets_at) : NaN;
     ensurePlanEntry(pid, rp.planType, null, {
-      isActive: pid === plan.id,
+      codexClient: r7d?.codexClient,
+      quotaSource: r7dResetMs > nowMs ? 'session' : 'snapshot',
+      quotaObservedAt: r7d?._ts || r5h?._ts,
       hasFiveHourLimit: rp.hasFiveHourWindow,
-      fiveHour: r5h
-        ? {
-            supported: Boolean(rp.hasFiveHourWindow),
-            usedPercentage: Number(r5h.used_percent ?? 0),
-            remainingPercentage: Number(Math.max(0, 100 - Number(r5h.used_percent ?? 0)).toFixed(1)),
-            resetsAt: !Number.isNaN(r5hResetMs) ? new Date(r5hResetMs).toISOString() : null
-          }
-        : null,
-      sevenDay: r7d
-        ? {
-            usedPercentage: Number(r7d.used_percent ?? 0),
-            remainingPercentage: Number(Math.max(0, 100 - Number(r7d.used_percent ?? 0)).toFixed(1)),
-            resetsAt: !Number.isNaN(r7dResetMs) ? new Date(r7dResetMs).toISOString() : null
-          }
-        : null,
+      fiveHour: gptProfileWindow(null, r5h),
+      sevenDay: gptProfileWindow(null, r7d),
       lastActiveAt: rp.lastActiveAt || null
     });
   }
 
-  // 4) Attribute 30d turns/cost to each detected plan
-  for (const t of turns30d) {
-    const tPlanId = t.planId || (planMap.size > 1 && t.ts < cycle7dStartMs ? 'plus' : plan.id);
-    const entry = [...planMap.values()].find(p => p.planId === tPlanId) || [...planMap.values()][0];
-    if (!entry) continue;
-    entry.thirtyDayCostUsd += Number(t.totalCostUsd || 0);
-    entry.thirtyDayTurns += 1;
-    entry.thirtyDayTokens +=
-      Number(t.inputTokens || 0) +
-      Number(t.cacheCreationTokens || 0) +
-      Number(t.cacheReadTokens || 0) +
-      Number(t.outputTokens || 0);
-    if (t.timestamp && (!entry.lastActiveAt || t.timestamp > entry.lastActiveAt)) {
-      entry.lastActiveAt = t.timestamp;
-    }
+  // Rollouts usually identify the plan, so only assign costs when that plan has one profile.
+  const profilesByPlan = new Map();
+  for (const profile of planMap.values()) {
+    const profiles = profilesByPlan.get(profile.planId) || [];
+    profiles.push(profile);
+    profilesByPlan.set(profile.planId, profiles);
+  }
+  const turnsByPlan = new Map();
+  for (const turn of sortedTurns) {
+    const planId = turn.planId || (planMap.size === 1 ? plan.id : null);
+    if (profilesByPlan.get(planId)?.length !== 1) continue;
+    if (!turnsByPlan.has(planId)) turnsByPlan.set(planId, []);
+    turnsByPlan.get(planId).push(turn);
   }
 
   // Populate each detected plan's empirical 7D budget from live inference or its own official historical cycles
@@ -7268,18 +7384,30 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
         const histAcc = empPlanBudgets.get(p.planId);
         if (typeof profSaved === 'number' && profSaved > 0) {
           emp7d = Number(profSaved.toFixed(2));
-        } else if (histAcc && histAcc.count > 0) {
+        } else if (profilesByPlan.get(p.planId).length === 1 && histAcc && histAcc.count > 0) {
           emp7d = Number((histAcc.sum / histAcc.count).toFixed(2));
         }
       }
-      return {
+      const profileTurns = turnsByPlan.get(p.planId) || [];
+      const usage = sumTurnMetrics(profileTurns.filter(t => t.ts >= nowMs - THIRTY_D_MS));
+      const profile = {
         ...p,
+        usageAttributed: profilesByPlan.get(p.planId).length === 1,
         fiveHourBudgetUsd: p.isActive
           ? (typeof fiveHourBudgetUsd === 'number' ? Number(fiveHourBudgetUsd.toFixed(2)) : null)
           : (gptResetRec?.byProfile?.[p.profileKey]?.lastCalibrated5hBudgetUsd || null),
         sevenDayBudgetUsd: emp7d,
-        thirtyDayCostUsd: Number(p.thirtyDayCostUsd.toFixed(2))
+        thirtyDayCostUsd: Number(usage.costUsd.toFixed(2)),
+        thirtyDayTurns: usage.turns,
+        thirtyDayTokens: usage.totalTokens
       };
+      if (!p.isActive || planMap.size > 1) {
+        const week = buildGptProfileWeek(profile, profileTurns, gptHistoryInputs.quotaHistoryRecords || [], sessionSamples, nowMs);
+        profile.sevenDay = p.isActive
+          ? { ...profile.sevenDay, dailyBreakdown: profile.usageAttributed ? dailyBreakdown : null, weeklyHistory: week?.weeklyHistory, resetInfo: gptResolved.resetInfo }
+          : week;
+      }
+      return profile;
     })
     .sort((a, b) => {
       if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
@@ -7371,7 +7499,8 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
 export function getModelRegistrySummary() {
   return describeRegistry(
     Object.keys(activePricing.MODEL_PRICING || {}),
-    activePricing.isKnownModel || (() => false)
+    activePricing.isKnownModel || (() => false),
+    activePricing.normalizeModelKey
   );
 }
 
@@ -7994,8 +8123,8 @@ function computeOrchestratorStats(allSessions, { cutoffMs = 0 } = {}) {
     let isSameUnitPrice = false;
     if (!isExecutorOnly && !isPlannerOnly && info.plannerModelKey && info.executorModelKey) {
       const refTs = info.executorTurns[0]?.timestamp || session.lastTimestamp || null;
-      const pSpec = activePricing.getModelSpec(info.plannerModelKey, refTs);
-      const eSpec = activePricing.getModelSpec(info.executorModelKey, refTs);
+      const pSpec = activePricing.getModelSpec(info.plannerModelKey, refTs, activeOverrides);
+      const eSpec = activePricing.getModelSpec(info.executorModelKey, refTs, activeOverrides);
       isSameUnitPrice = Boolean(
         pSpec &&
           eSpec &&
@@ -8308,7 +8437,15 @@ function extractGptRolloutRateLimits(gptSessions, activePlanId = null) {
     }
     if (classified.sevenDay && typeof classified.sevenDay.used_percent === 'number') {
       const sTs = classified.sevenDay._ts || rl.timestamp || s.lastTimestamp || '';
-      const entry = { ...classified.sevenDay, _ts: sTs, planType: rlPlanType, planId: rlPlanId };
+      const entry = {
+        ...classified.sevenDay,
+        _ts: sTs,
+        planType: rlPlanType,
+        planId: rlPlanId,
+        codexClient: s.codexClient || null,
+        fiveHour: classified.fiveHour,
+        hasFiveHourWindow: rl.hasFiveHourWindow
+      };
       gptSecondarySnapshots.push(entry);
       if (!bucket.latestSevenDay || sTs > (bucket.latestSevenDay._ts || '')) {
         bucket.latestSevenDay = entry;
@@ -8426,7 +8563,14 @@ function raceWithBudget(promise, budgetMs) {
   ]);
 }
 
+export function normalizeDashboardDays(value) {
+  if (value === 'all' || value === 'today') return value;
+  const days = Number(value);
+  return Number.isFinite(days) && days > 0 ? days : 30;
+}
+
 export async function getDashboardSnapshot({ days = 30, tz = null, force = false } = {}) {
+  days = normalizeDashboardDays(days);
   const settings = loadUserSettings();
   const normTz = normalizeTimezoneId(tz || settings.timezone || 'Asia/Shanghai');
   const inflightKey = `${days}|${normTz}|${force ? '1' : '0'}`;
@@ -8445,7 +8589,7 @@ export async function getDashboardSnapshot({ days = 30, tz = null, force = false
 async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai', force = false, settings }) {
   const startPerf = performance.now();
   await refreshPricingModule();
-  activeTimezoneId = tz;
+  refreshPricingOverrides();
 
   // Fetch live official quotas (Antigravity LS RPC + Claude OAuth + Codex WHAM):
   // - When `force` is true: await full fresh responses (with Antigravity forceRefresh=true)
@@ -8476,6 +8620,9 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
     ]);
   }
 
+  // The remaining aggregation is synchronous and uses this request's timezone.
+  activeTimezoneId = tz;
+  refreshPricingOverrides();
   const liveQuota = loadLiveQuota();
   let quotaHistory = archiveLiveQuotaSnapshot(liveQuota);
   const claudeOfficialHistory = loadClaudeOfficialPlanUsage();
@@ -8514,6 +8661,7 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
       const needsReprice =
         t._pricedVer !== ENGINE_VERSION ||
         typeof t.totalCostUsd !== 'number' ||
+        (t._pricedOverrideSig ?? null) !== activeOverrideSig ||
         (t.platform === 'gpt' && t._pricedPlanId !== effectivePlanId);
       if (needsReprice) {
         const pricingInput =
@@ -8542,10 +8690,12 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
     const lt = allSessions[i].lastTimestamp || '';
     if (lt > maxLastTs) maxLastTs = lt;
   }
-  const sessionsSig = `${ENGINE_VERSION}|${allSessions.length}|${allClaudeTurns.length}|${allAgyTurns.length}|${allGptTurns.length}|${maxLastTs}`;
+  const nowMs = Date.now();
+  const todayDateStr = toLocalDateStr(nowMs);
+  const sessionsSig = `${ENGINE_VERSION}|${parsedDataRevision}|${activeOverrideSig || ''}|${activeGptPlanHint || ''}|${activeGptSubStartMs}|${allSessions.length}|${allClaudeTurns.length}|${allAgyTurns.length}|${allGptTurns.length}|${maxLastTs}`;
   const liveSig = `${liveQuota.antigravity?.updatedAt || ''}|${liveQuota.claude?.updatedAt || ''}|${liveQuota.gpt?.updatedAt || ''}|${liveQuota.gpt?.profileKey || ''}`;
   const settingsSig = `${settings.claudePlan}|${settings.antigravityPlan}|${settings.gptPlan}|${settings.gptPlanManual ? 1 : 0}|${settings.customClaude5hUsd}|${settings.customAgy5hUsd}|${settings.customGpt5hUsd}`;
-  const fullDataSig = `${sessionsSig}|${liveSig}|${settingsSig}`;
+  const fullDataSig = `${sessionsSig}|${liveSig}|${settingsSig}|${todayDateStr}`;
   const snapCacheKey = `${days}|${activeTimezoneId}`;
   const cachedSnap = memoizedHeavyAgg.lastSnapshots.get(snapCacheKey);
   if (
@@ -8562,7 +8712,6 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
     };
   }
 
-  const nowMs = Date.now();
   const turnsByPool = buildTurnsByPoolMap(allClaudeTurns, allAgyTurns, allGptTurns);
   const reconciled = reconcileExpiredQuotaResets(nowMs, turnsByPool, settings, liveQuota);
   const quotaResets = reconciled.quotaResets;
@@ -8608,7 +8757,6 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
 
   // Date range filter for dashboard charts & tables (using activeTimezoneId)
   const todayStartMs = getTzDayStartMs(nowMs);
-  const todayDateStr = toLocalDateStr(nowMs);
 
   const cutoffMs =
     days === 'all' || !days

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import {
   getDashboardSnapshot,
+  normalizeDashboardDays,
   fetchAntigravityOfficialQuota,
   getModelRegistrySummary,
   getQuotaResetsState
@@ -47,8 +48,8 @@ if (process.argv[2] === 'resets') {
   process.exit(0);
 }
 
-const daysArg = process.argv[2] || '30';
-const snap = await getDashboardSnapshot({ days: daysArg === 'all' ? 'all' : Number(daysArg) });
+const days = normalizeDashboardDays(process.argv[2]);
+const snap = await getDashboardSnapshot({ days });
 
 const fmtTok = n => {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
@@ -57,7 +58,7 @@ const fmtTok = n => {
 };
 
 console.log(`\n======================================================================`);
-console.log(`  Claude Code & Antigravity 全局订阅与使用量统计 (${daysArg === 'all' ? '全部历史' : daysArg === 'today' ? '今日 (当天)' : `近 ${daysArg} 天`})`);
+console.log(`  Claude Code & Antigravity 全局订阅与使用量统计 (${days === 'all' ? '全部历史' : days === 'today' || days === 1 ? '今日 (当天)' : `近 ${days} 天`})`);
 console.log(`  扫描耗时: ${snap.scanDurationMs} ms | 生成时间: ${new Date(snap.generatedAt).toLocaleString()}`);
 console.log(`======================================================================\n`);
 

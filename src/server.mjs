@@ -4,8 +4,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { exec, execSync, spawn } from 'node:child_process';
 import * as initialCollector from './collector.mjs';
+import { buildWeeklyReport, weeklyReportFilename } from './weekly-report.mjs';
 
-const SERVER_VERSION = 2;
+const SERVER_VERSION = 3;
 const PORT = Number(process.env.PORT || 4321);
 const PUBLIC_DIR = path.resolve(import.meta.dirname, '..', 'public');
 const DATA_DIR = path.resolve(import.meta.dirname, '..', 'data');
@@ -155,15 +156,29 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/snapshot') {
-      const daysParam = url.searchParams.get('days') || '30';
-      const days =
-        daysParam === 'all' || daysParam === 'today' ? daysParam : Number(daysParam) || 30;
+      const days = url.searchParams.get('days');
       const tz = url.searchParams.get('tz') || null;
       const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
       const collector = await getCollector();
       const snapshot = await collector.getDashboardSnapshot({ days, tz, force });
       snapshot.hookScriptPath = HOOK_SCRIPT_PATH;
       return sendJson(res, 200, snapshot);
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/reports/weekly') {
+      try {
+        const report = await buildWeeklyReport();
+        const body = JSON.stringify(report, null, 2) + '\n';
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${weeklyReportFilename(report)}"`,
+          'Cache-Control': 'no-store'
+        });
+        return res.end(body);
+      } catch (err) {
+        appendServerLog('weeklyReport', err);
+        return sendJson(res, 500, { error: '生成上周周报失败，请重试。' });
+      }
     }
 
     if (req.method === 'POST' && url.pathname === '/api/settings') {
