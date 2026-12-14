@@ -27,9 +27,10 @@ let activeOverrideSig = null;
 // Incremental file parse cache: filePath -> { mtimeMs, size, pricingVersion, ..., data }
 let ENGINE_VERSION = staticPricing.PRICING_VERSION;
 const CLAUDE_PARSER_VERSION = 5;
-const CODEX_PARSER_VERSION = 10;
-const CODEX_ROLLOUT_PARSER_VERSION = 12;
+const CODEX_PARSER_VERSION = 11;
+const CODEX_ROLLOUT_PARSER_VERSION = 15;
 const AGY_PARSER_VERSION = 8;
+const OMP_PARSER_VERSION = 1;
 const GPT_WEEKLY_WINDOW_THRESHOLD_SEC = 24 * 3600;
 const fileCache = new Map();
 const logFileCache = new Map();
@@ -169,7 +170,8 @@ const scanStateCache = {
     fileMeta: new Map(),  // filePath -> { checkedAt, mtimeMs, size, dbSig }
     logIndexMemo: new Map() // surfaceRoot -> { checkedAt, map }
   },
-  gpt: { scannedAt: 0, sessions: null, fileMeta: new Map() }
+  gpt: { scannedAt: 0, sessions: null, fileMeta: new Map() },
+  omp: { scannedAt: 0, root: null, sessions: null, fileMeta: new Map() }
 };
 const inFlightSnapshots = new Map();
 const memoizedHeavyAgg = {
@@ -179,7 +181,10 @@ const memoizedHeavyAgg = {
   orchAll: null,
   annualSig: '',
   annualSeries: null,
-  lastSnapshots: new Map() // key -> { createdAt, dataSig, snapshot }
+  repriceSig: '',
+  quotaBase: { sig: '', createdAt: 0, expiresAt: 0, quotaStatus: null, quotaResetsState: null },
+  todayBase: { sig: '', todayTotals: null, todayTotalsWithModels: null },
+  lastSnapshots: new Map() // key -> { createdAt, expiresAt, dataSig, snapshot }
 };
 
 function parseResetTimestampMs(val) {
@@ -291,8 +296,12 @@ function ensureDiskCacheLoaded() {
   diskCacheLoaded = true;
   try {
     const db = openCacheDb();
-    const rows = db.prepare('SELECT key, mtime_ms, size, pricing_ver, parser_ver, db_sig, payload FROM file_cache').all();
-    for (const r of rows) {
+    // Avoid holding the serialized cache alongside every hydrated session.
+    const files = db.prepare('SELECT key, mtime_ms, size, pricing_ver, parser_ver, db_sig, payload FROM file_cache');
+    let hasRows = false;
+    for (const r of files.iterate ? files.iterate() : files.all()) {
+      hasRows = true;
+      if (r.key.startsWith('codex_rollout:') && r.parser_ver !== CODEX_ROLLOUT_PARSER_VERSION) continue;
       if (r.pricing_ver !== ENGINE_VERSION) continue;
       try {
         const data = hydrateSessionData(JSON.parse(r.payload), r.pricing_ver);
@@ -304,14 +313,15 @@ function ensureDiskCacheLoaded() {
           data
         };
         if (r.key.startsWith('codex_')) entry.codexParserVersion = r.parser_ver;
+        else if (r.key.startsWith('omp:')) entry.ompParserVersion = r.parser_ver;
         else if (r.key.includes('transcript.jsonl')) entry.agyParserVersion = r.parser_ver;
         else entry.claudeParserVersion = r.parser_ver;
         fileCache.set(r.key, entry);
       } catch {}
     }
 
-    const logRows = db.prepare('SELECT path, mtime_ms, size, payload FROM log_cache').all();
-    for (const r of logRows) {
+    const logs = db.prepare('SELECT path, mtime_ms, size, payload FROM log_cache');
+    for (const r of logs.iterate ? logs.iterate() : logs.all()) {
       try {
         logFileCache.set(r.path, {
           mtimeMs: r.mtime_ms,
@@ -322,7 +332,7 @@ function ensureDiskCacheLoaded() {
     }
 
     // One-time automatic migration from legacy monolithic parsed_cache.json -> incremental SQLite cache
-    if (rows.length === 0 && fs.existsSync(DISK_CACHE_FILE)) {
+    if (!hasRows && fs.existsSync(DISK_CACHE_FILE)) {
       try {
         const rawCache = JSON.parse(fs.readFileSync(DISK_CACHE_FILE, 'utf8'));
         const deduped = new Map();
@@ -381,7 +391,7 @@ function flushDiskCache() {
         const entry = fileCache.get(key);
         if (!entry) continue;
         const parserVer =
-          entry.agyParserVersion ?? entry.codexParserVersion ?? entry.claudeParserVersion ?? 0;
+          entry.agyParserVersion ?? entry.codexParserVersion ?? entry.ompParserVersion ?? entry.claudeParserVersion ?? 0;
         const compact = compactSessionForCache(entry.data);
         upsertFile.run(
           key,
@@ -413,8 +423,16 @@ function flushDiskCache() {
   } catch {}
 }
 
+const SUBSCRIPTION_KEYS = ['claude', 'gpt', 'agy-gemini', 'agy-tp'];
+
+function visibleSubscriptions(keys) {
+  if (!Array.isArray(keys)) return [...SUBSCRIPTION_KEYS];
+  return SUBSCRIPTION_KEYS.filter(key => keys.includes(key));
+}
+
 export function loadUserSettings() {
   const defaults = {
+    visibleSubscriptions: [...SUBSCRIPTION_KEYS],
     claudePlan: 'pro',          // 'pro' | 'team' | 'max5x' | 'max20x'
     antigravityPlan: 'ultra5x', // 'pro' | 'ultra5x' | 'ultra'
     gptPlan: 'auto',            // 'auto' | 'free' | 'go' | 'plus' | 'team' | 'enterprise' | 'prolite' | 'business_premium' | 'pro'
@@ -426,7 +444,8 @@ export function loadUserSettings() {
   };
   try {
     if (fs.existsSync(SETTINGS_FILE)) {
-      return { ...defaults, ...JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')) };
+      const saved = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+      return { ...defaults, ...saved, visibleSubscriptions: visibleSubscriptions(saved.visibleSubscriptions) };
     }
   } catch {}
   return defaults;
@@ -445,7 +464,10 @@ export function saveUserSettings(patch) {
     }
   }
   const updated = { ...current, ...normalizedPatch };
-  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(updated, null, 2), 'utf8');
+  updated.visibleSubscriptions = visibleSubscriptions(updated.visibleSubscriptions);
+  const temp = SETTINGS_FILE + '.tmp.' + process.pid;
+  fs.writeFileSync(temp, JSON.stringify(updated, null, 2), 'utf8');
+  fs.renameSync(temp, SETTINGS_FILE);
   return updated;
 }
 
@@ -1230,8 +1252,7 @@ function processOfficialQuotaTransition(history, resetState, snap) {
         prevStageStartMs + 60_000,
         Math.min(
           currAsOfMs,
-          !Number.isNaN(prevResetMs) ? prevResetMs : currAsOfMs,
-          Number.isFinite(newStartMs) && newStartMs > prevStageStartMs ? newStartMs : currAsOfMs
+          !Number.isNaN(prevResetMs) ? prevResetMs : currAsOfMs
         )
       );
       const prevPlanId = prev.planId || 'plus';
@@ -1825,10 +1846,10 @@ function parseClaudeJsonlFile(filePath, stat) {
   return data;
 }
 
-function scanAllClaudeSessions({ force = false } = {}) {
+function scanAllClaudeSessions({ force = false, maxAgeMs = 6000 } = {}) {
   ensureDiskCacheLoaded();
   const now = Date.now();
-  if (!force && scanStateCache.claude.sessions && now - scanStateCache.claude.scannedAt < 2500) {
+  if (!force && scanStateCache.claude.sessions && now >= scanStateCache.claude.scannedAt && now - scanStateCache.claude.scannedAt < maxAgeMs) {
     return scanStateCache.claude.sessions;
   }
   const claudeProjectsDir = path.join(HOME, '.claude', 'projects');
@@ -3007,10 +3028,10 @@ async function mapWithConcurrency(items, limit, fn) {
   return results;
 }
 
-export async function scanAllAntigravitySessionsAsync({ force = false } = {}) {
+export async function scanAllAntigravitySessionsAsync({ force = false, maxAgeMs = 6000 } = {}) {
   ensureDiskCacheLoaded();
   const now = Date.now();
-  if (!force && scanStateCache.antigravity.sessions && now - scanStateCache.antigravity.scannedAt < 2500) {
+  if (!force && scanStateCache.antigravity.sessions && now >= scanStateCache.antigravity.scannedAt && now - scanStateCache.antigravity.scannedAt < maxAgeMs) {
     return scanStateCache.antigravity.sessions;
   }
 
@@ -3242,53 +3263,139 @@ function formatCodexModelWithEffort(rawModel, effort, defaultModel = 'gpt-6.2-so
   return base;
 }
 
+const MAX_SINGLE_JSONL_LINE_BYTES = 8 * 1024 * 1024;
+
+// Compare bounded samples at the old file boundaries before trusting an append.
+// Store only their digest, never raw lines (which may include large tool outputs).
+function codexBoundaryDigest(fd, size) {
+  const hash = createHash('sha256');
+  const buf = Buffer.allocUnsafe(Math.min(4096, size));
+  for (const offset of [0, Math.max(buf.length, size - buf.length)]) {
+    const length = Math.min(buf.length, size - offset);
+    if (length <= 0) break;
+    if (fs.readSync(fd, buf, 0, length, offset) !== length) throw new Error('Short rollout read');
+    hash.update(buf.subarray(0, length));
+  }
+  return hash.digest('hex');
+}
+
+function forEachCodexJsonlLineSync(fd, start, end, onLine) {
+  // Read exactly the snapshot size. A writer may append while this scan is running.
+  const buf = Buffer.allocUnsafe(Math.min(1024 * 1024, end - start));
+  let chunks = [];
+  let lineBytes = 0;
+  let lineStart = start;
+  const flush = tail => {
+    if (!lineBytes || lineBytes > MAX_SINGLE_JSONL_LINE_BYTES) return true;
+    const bytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, lineBytes);
+    const line = bytes.toString('utf8').trim();
+    if (!line) return true;
+    let obj;
+    try { obj = JSON.parse(line); } catch { return !tail; }
+    onLine(obj);
+    return true;
+  };
+  for (let offset = start; offset < end;) {
+    const count = fs.readSync(fd, buf, 0, Math.min(buf.length, end - offset), offset);
+    if (!count) throw new Error('Rollout truncated during read');
+    const block = buf.subarray(0, count);
+    let pos = 0;
+    while (pos < count) {
+      const nl = block.indexOf(0x0a, pos);
+      const piece = block.subarray(pos, nl < 0 ? count : nl);
+      lineBytes += piece.length;
+      if (lineBytes <= MAX_SINGLE_JSONL_LINE_BYTES && piece.length) {
+        // Only an unfinished line needs a copy across buffer reuses.
+        chunks.push(nl < 0 ? Buffer.from(piece) : piece);
+      }
+      if (nl < 0) break;
+      flush(false);
+      chunks = [];
+      lineBytes = 0;
+      pos = nl + 1;
+      lineStart = offset + pos;
+    }
+    offset += count;
+  }
+  // Valid final JSON counts immediately even without LF. A partial UTF-8/JSON
+  // record is replayed from its byte boundary when more bytes arrive.
+  return flush(true) ? end : lineStart;
+}
+
 function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
   const cacheKey = `codex_rollout:${filePath}`;
   const cached = fileCache.get(cacheKey);
-  if (
-    cached &&
-    cached.mtimeMs === stat.mtimeMs &&
-    cached.size === stat.size &&
-    cached.pricingVersion === ENGINE_VERSION &&
-    cached.codexParserVersion === CODEX_ROLLOUT_PARSER_VERSION
-  ) {
-    return cached.data;
+  const identity = JSON.stringify([stat.dev, stat.ino, stat.birthtimeMs, fallbackDefaults]) + '|';
+  const signature = identity + stat.ctimeMs + '|';
+  const compatible = cached?.codexParserVersion === CODEX_ROLLOUT_PARSER_VERSION &&
+    cached.pricingVersion === ENGINE_VERSION && cached.dbSig?.startsWith(identity);
+  if (compatible && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size &&
+      cached.dbSig.startsWith(signature)) return cached.data;
+
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    let resume = null;
+    if (compatible && stat.size > cached.size && stat.mtimeMs >= cached.mtimeMs) {
+      let saved;
+      try { saved = JSON.parse(cached.dbSig.slice(cached.dbSig.indexOf('|', identity.length) + 1)); } catch {}
+      if (Number.isSafeInteger(saved?.offset) && saved.offset >= 0 && saved.offset <= cached.size &&
+          saved.digest === codexBoundaryDigest(fd, cached.size)) {
+        resume = saved;
+      }
+    }
+    const digest = codexBoundaryDigest(fd, stat.size);
+    const { data, state } = readCodexRollout(fd, filePath, stat, fallbackDefaults, resume, cached?.data);
+    setFileCacheEntry(cacheKey, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      pricingVersion: ENGINE_VERSION,
+      codexParserVersion: CODEX_ROLLOUT_PARSER_VERSION,
+      dbSig: signature + JSON.stringify({ ...state, digest }),
+      data
+    });
+    return data;
+  } finally {
+    fs.closeSync(fd);
   }
+}
 
-  let sessionId = path.basename(filePath, '.jsonl').replace(/^rollout-[^-]+-/, '');
-  let codexClient = null;
-  let cwd = '';
-  let activeModel = fallbackDefaults.model || 'gpt-6.2-sol';
-  let activeEffort = fallbackDefaults.effort || '';
-  let activeServiceTier = fallbackDefaults.serviceTier || 'default';
-  let firstUserPrompt = '';
-  let firstTimestamp = null;
-  let lastTimestamp = null;
-  let promptSeq = 0;
-  let prevTotalTokens = 0;
-  let prevInputTokens = 0;
-  let prevCachedTokens = 0;
-  let prevCacheWriteTokens = 0;
-  let prevOutputTokens = 0;
-  let prevReasoningTokens = 0;
-  let lastTurnStartMs = null;
-  let pendingToolCalls = 0;
-  let latestRateLimits = null;
-  let activePlanType = null;
-  let activePlanId = null;
-  let sawTaskStarted = false;
-  const turns = [];
+function codexTokenCounters(raw, excludesReasoning) {
+  if (!raw || typeof raw !== 'object') return null;
+  // Empty quota refreshes do not reset the cumulative usage counters.
+  if (raw.input_tokens == null && raw.output_tokens == null && raw.total_tokens == null) return null;
+  const input = Number(raw.input_tokens ?? 0);
+  const cached = Number(raw.cached_input_tokens ?? 0);
+  const write = Number(raw.cache_write_input_tokens ?? 0);
+  let output = Number(raw.output_tokens ?? 0);
+  const reasoning = Number(raw.reasoning_output_tokens ?? 0);
+  const total = Number(raw.total_tokens ?? (input + output));
+  if (![input, cached, write, output, reasoning, total].every(n => Number.isSafeInteger(n) && n >= 0)) return null;
+  if (excludesReasoning && input + output + reasoning === total) output += reasoning;
+  if (input + output !== total || cached + write > input || reasoning > output) return null;
+  return { input, cached, write, output, reasoning, total };
+}
 
-  const content = fs.readFileSync(filePath, 'utf8');
-  const lines = content.split('\n');
+function readCodexRollout(fd, filePath, stat, fallbackDefaults, resume, previous) {
+  let {
+    sessionId = path.basename(filePath, '.jsonl').replace(/^rollout-[^-]+-/, ''),
+    codexClient = null, cwd = '', firstUserPrompt = '', firstTimestamp = null, lastTimestamp = null,
+    activeModel = fallbackDefaults.model || 'gpt-6.2-sol',
+    activeEffort = fallbackDefaults.effort || '',
+    activeServiceTier = fallbackDefaults.serviceTier || 'default',
+    promptSeq = 0, sawTaskStarted = false, lastTurnStartMs = null, pendingToolCalls = 0,
+    prevTotalTokens = 0, prevInputTokens = 0, prevCachedTokens = 0, prevCacheWriteTokens = 0,
+    prevOutputTokens = 0, prevReasoningTokens = 0, lastUsageKey = null, lastCumulative = 0,
+    lastCumulativeMs = null,
+    activePlanType = null, activePlanId = null
+  } = resume || {};
+  let latestRateLimits = resume ? previous.latestRateLimits : null;
+  const weeklyQuotaPoints = resume ? previous.weeklyQuotaPoints.slice() : [];
+  const turns = resume ? previous.turns.slice() : [];
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line) continue;
+  const offset = forEachCodexJsonlLineSync(fd, resume?.offset || 0, stat.size, obj => {
     try {
-      const obj = JSON.parse(line);
-      const tsStr = obj.timestamp || null;
-      const tsMs = tsStr ? Date.parse(tsStr) : NaN;
+      const tsMs = Date.parse(obj.timestamp);
+      const tsStr = Number.isFinite(tsMs) ? obj.timestamp : null;
       if (tsStr) {
         if (!firstTimestamp || tsStr < firstTimestamp) firstTimestamp = tsStr;
         if (!lastTimestamp || tsStr > lastTimestamp) lastTimestamp = tsStr;
@@ -3357,6 +3464,13 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
           const rlPlanType = rl.plan_type ? String(rl.plan_type).toLowerCase() : null;
           const rlPlanId = rlPlanType ? (resolveGptPlanKey(rlPlanType) || rlPlanType) : null;
           if (rlPlanType) {
+            if (!activePlanType) {
+              // Use the first observed plan for earlier turns, even if later turns switch accounts.
+              for (let i = 0; i < turns.length; i++) {
+                const priced = { ...turns[i], planType: rlPlanType, planId: rlPlanId, _pricedPlanId: rlPlanId };
+                turns[i] = { ...priced, ...calculateTurnCost(priced) };
+              }
+            }
             activePlanType = rlPlanType;
             activePlanId = rlPlanId;
           }
@@ -3394,6 +3508,34 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
                 : (samePlan ? prev.secondary || null : null),
               timestamp: rlTs
             };
+            if (hasValid7d) {
+              const resetsAtMs7d = parseResetTimestampMs(classified.sevenDay.resets_at);
+              const usedPct7d = Number(classified.sevenDay.used_percent);
+              const pointTsMs = !Number.isNaN(tsMs) ? tsMs : Date.parse(rlTs);
+              if (Number.isFinite(resetsAtMs7d) && Number.isFinite(usedPct7d) && Number.isFinite(pointTsMs)) {
+                const prevPt = weeklyQuotaPoints.at(-1);
+                if (
+                  prevPt &&
+                  prevPt.planId === rlPlanId &&
+                  Math.abs(prevPt.resetsAtMs - resetsAtMs7d) <= 60_000 &&
+                  prevPt.usedPct === usedPct7d
+                ) {
+                  const prevPrev = weeklyQuotaPoints.length >= 2 ? weeklyQuotaPoints[weeklyQuotaPoints.length - 2] : null;
+                  if (
+                    prevPrev &&
+                    prevPrev.planId === rlPlanId &&
+                    Math.abs(prevPrev.resetsAtMs - resetsAtMs7d) <= 60_000 &&
+                    prevPrev.usedPct === usedPct7d
+                  ) {
+                    weeklyQuotaPoints[weeklyQuotaPoints.length - 1] = { ...prevPt, ts: pointTsMs };
+                  } else {
+                    weeklyQuotaPoints.push({ ts: pointTsMs, usedPct: usedPct7d, resetsAtMs: resetsAtMs7d, planId: rlPlanId });
+                  }
+                } else {
+                  weeklyQuotaPoints.push({ ts: pointTsMs, usedPct: usedPct7d, resetsAtMs: resetsAtMs7d, planId: rlPlanId });
+                }
+              }
+            }
           } else if (isCodexBucket && !latestRateLimits) {
             latestRateLimits = {
               ...rl,
@@ -3407,57 +3549,66 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
           }
         }
         if (p.type === 'token_count' && p.info) {
-          const lastUsage = p.info.last_token_usage;
-          const totalUsage = p.info.total_token_usage;
-          let inputTokens = 0;
-          let cacheCreationTokens = 0;
-          let cacheReadTokens = 0;
-          let outputTokens = 0;
-          let thinkingTokens = 0;
-
-          if (totalUsage) {
-            const curIn = Number(totalUsage.input_tokens || 0);
-            const curCached = Number(totalUsage.cached_input_tokens || 0);
-            const curCacheWrite = Number(totalUsage.cache_write_input_tokens || 0);
-            let curOut = Number(totalUsage.output_tokens || 0);
-            const curReas = Number(totalUsage.reasoning_output_tokens || 0);
-            const curTot = Number(totalUsage.total_tokens || curIn + curOut);
-            if (p.info.last_usage_includes_reasoning === false && curIn + curOut + curReas === curTot) {
-              curOut += curReas;
+          const excludesReasoning = p.info.last_usage_includes_reasoning === false;
+          const rawTotal = p.info.total_token_usage;
+          const total = codexTokenCounters(rawTotal, excludesReasoning);
+          const last = codexTokenCounters(p.info.last_token_usage, excludesReasoning);
+          let delta = last;
+          if (total) {
+            // Last-only events may be ahead of the cumulative stream. Only a
+            // drop below an observed cumulative value can be a counter reset.
+            const reset = total.total < lastCumulative;
+            if (reset && lastCumulativeMs != null && tsMs <= lastCumulativeMs) return;
+            lastCumulative = total.total;
+            if (tsStr) lastCumulativeMs = tsMs;
+            if (!reset && total.total <= prevTotalTokens) return;
+            if (reset) {
+              // Without a matching last usage the lower snapshot is a new
+              // baseline, not evidence that those tokens were just consumed.
+              delta = last?.total === total.total ? last : null;
+            } else {
+              // Some snapshots omit optional counters. Absence is not a drop
+              // to zero and must not discard an otherwise valid token delta.
+              if (rawTotal.cached_input_tokens == null) total.cached = prevCachedTokens;
+              if (rawTotal.cache_write_input_tokens == null) total.write = prevCacheWriteTokens;
+              if (rawTotal.reasoning_output_tokens == null) total.reasoning = prevReasoningTokens;
+              const input = total.input - prevInputTokens;
+              const output = total.output - prevOutputTokens;
+              const cached = total.cached - prevCachedTokens;
+              const write = total.write - prevCacheWriteTokens;
+              const reasoning = total.reasoning - prevReasoningTokens;
+              delta = input >= 0 && output >= 0 && cached >= 0 && write >= 0 && cached + write <= input &&
+                reasoning >= 0 && reasoning <= output
+                ? { input, cached, write, output, reasoning }
+                : last?.total === total.total - prevTotalTokens ? last : null;
             }
-            // Skip duplicate or non-increasing cumulative snapshots
-            if (curTot <= prevTotalTokens) continue;
-            const deltaIn = Math.max(0, curIn - prevInputTokens);
-            cacheReadTokens = Math.max(0, curCached - prevCachedTokens);
-            cacheCreationTokens = Math.max(0, curCacheWrite - prevCacheWriteTokens);
-            inputTokens = Math.max(0, deltaIn - cacheReadTokens - cacheCreationTokens);
-            outputTokens = Math.max(0, curOut - prevOutputTokens);
-            thinkingTokens = Math.max(0, curReas - prevReasoningTokens);
-            prevInputTokens = curIn;
-            prevCachedTokens = curCached;
-            prevCacheWriteTokens = curCacheWrite;
-            prevOutputTokens = curOut;
-            prevReasoningTokens = curReas;
-            prevTotalTokens = curTot;
-          } else if (lastUsage && (lastUsage.input_tokens > 0 || lastUsage.output_tokens > 0)) {
-            const rawIn = Number(lastUsage.input_tokens || 0);
-            cacheReadTokens = Number(lastUsage.cached_input_tokens || 0);
-            cacheCreationTokens = Number(lastUsage.cache_write_input_tokens || 0);
-            inputTokens = Math.max(0, rawIn - cacheReadTokens - cacheCreationTokens);
-            outputTokens = Number(lastUsage.output_tokens || 0);
-            thinkingTokens = Number(lastUsage.reasoning_output_tokens || 0);
-            if (p.info.last_usage_includes_reasoning === false && thinkingTokens > 0 && rawIn + outputTokens + thinkingTokens === Number(lastUsage.total_tokens || 0)) {
-              outputTokens += thinkingTokens;
-            }
-            prevInputTokens += rawIn;
-            prevCachedTokens += cacheReadTokens;
-            prevCacheWriteTokens += cacheCreationTokens;
-            prevOutputTokens += outputTokens;
-            prevReasoningTokens += thinkingTokens;
-            prevTotalTokens += Number(lastUsage.total_tokens || rawIn + outputTokens);
+            prevInputTokens = total.input;
+            prevCachedTokens = total.cached;
+            prevCacheWriteTokens = total.write;
+            prevOutputTokens = total.output;
+            prevReasoningTokens = total.reasoning;
+            prevTotalTokens = total.total;
+          } else if (last && !rawTotal) {
+            // The same last-only event may be replayed with refreshed quotas.
+            // Distinct timestamps with identical usage remain separate turns.
+            const key = tsStr && JSON.stringify([tsStr, last]);
+            if (key && key === lastUsageKey) return;
+            prevInputTokens += last.input;
+            prevCachedTokens += last.cached;
+            prevCacheWriteTokens += last.write;
+            prevOutputTokens += last.output;
+            prevReasoningTokens += last.reasoning;
+            prevTotalTokens += last.total;
+          } else {
+            return;
           }
-
-          if (inputTokens + cacheCreationTokens + cacheReadTokens + outputTokens <= 0) continue;
+          if (!delta || delta.input + delta.output <= 0) return;
+          lastUsageKey = tsStr && last ? JSON.stringify([tsStr, last]) : null;
+          const inputTokens = delta.input - delta.cached - delta.write;
+          const cacheReadTokens = delta.cached;
+          const cacheCreationTokens = delta.write;
+          const outputTokens = delta.output;
+          const thinkingTokens = delta.reasoning;
 
           let durationMs = null;
           let tps = null;
@@ -3502,24 +3653,7 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
         }
       }
     } catch {}
-  }
-
-  if (activePlanType || activePlanId) {
-    for (let i = 0; i < turns.length; i++) {
-      let planBackfilled = false;
-      if (!turns[i].planType && activePlanType) {
-        turns[i].planType = activePlanType;
-        planBackfilled = true;
-      }
-      if (!turns[i].planId && activePlanId) {
-        turns[i].planId = activePlanId;
-        planBackfilled = true;
-      }
-      if (planBackfilled) {
-        Object.assign(turns[i], calculateTurnCost(turns[i]));
-      }
-    }
-  }
+  });
 
   const data = {
     sessionId,
@@ -3535,23 +3669,23 @@ function parseCodexRolloutJsonl(filePath, stat, fallbackDefaults = {}) {
     planId: activePlanId,
     codexClient,
     latestRateLimits,
+    weeklyQuotaPoints,
     turns
   };
 
-  setFileCacheEntry(cacheKey, {
-    mtimeMs: stat.mtimeMs,
-    size: stat.size,
-    pricingVersion: ENGINE_VERSION,
-    codexParserVersion: CODEX_ROLLOUT_PARSER_VERSION,
-    data
-  });
-  return data;
+  const state = {
+    offset, sessionId, codexClient, cwd, firstUserPrompt, firstTimestamp, lastTimestamp,
+    activeModel, activeEffort, activeServiceTier, promptSeq, sawTaskStarted, lastTurnStartMs, pendingToolCalls,
+    prevTotalTokens, prevInputTokens, prevCachedTokens, prevCacheWriteTokens, prevOutputTokens, prevReasoningTokens,
+    lastUsageKey, lastCumulative, lastCumulativeMs, activePlanType, activePlanId
+  };
+  return { data, state };
 }
 
-function scanAllGptSessions({ force = false } = {}) {
+function scanAllGptSessions({ force = false, maxAgeMs = 6000 } = {}) {
   ensureDiskCacheLoaded();
   const now = Date.now();
-  if (!force && scanStateCache.gpt.sessions && now - scanStateCache.gpt.scannedAt < 2500) {
+  if (!force && scanStateCache.gpt.sessions && now >= scanStateCache.gpt.scannedAt && now - scanStateCache.gpt.scannedAt < maxAgeMs) {
     return scanStateCache.gpt.sessions;
   }
   const codexRoot = path.join(HOME, '.codex');
@@ -3582,6 +3716,7 @@ function scanAllGptSessions({ force = false } = {}) {
 
   // 2. Scan rollout JSONL files in ~/.codex/sessions and ~/.codex/archived_sessions
   const seenRolloutSessionIds = new Set();
+  const gptFileMeta = scanStateCache.gpt.fileMeta;
   const walkJsonlDirs = dir => {
     if (!fs.existsSync(dir)) return;
     try {
@@ -3591,7 +3726,21 @@ function scanAllGptSessions({ force = false } = {}) {
           walkJsonlDirs(full);
         } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
           try {
-            const stat = fs.statSync(full);
+            const memo = gptFileMeta.get(full);
+            let stat;
+            if (
+              !force &&
+              memo &&
+              now >= memo.checkedAt &&
+              now - memo.stat.mtimeMs > 12 * 3600 * 1000 &&
+              now - memo.checkedAt < 45_000 &&
+              fileCache.has(`codex_rollout:${full}`)
+            ) {
+              stat = memo.stat;
+            } else {
+              stat = fs.statSync(full);
+              gptFileMeta.set(full, { stat, checkedAt: now });
+            }
             const parsed = parseCodexRolloutJsonl(full, stat, rolloutFallback);
             if (parsed.sessionId) seenRolloutSessionIds.add(parsed.sessionId);
             const previous = sessionMap.get(parsed.sessionId);
@@ -3609,6 +3758,28 @@ function scanAllGptSessions({ force = false } = {}) {
   walkJsonlDirs(path.join(codexRoot, 'archived_sessions'));
 
   // 3. Check ~/.codex/state_5.sqlite (`threads` & `projects`)
+  const accountPlanMap = new Map();
+  try {
+    const liveOnDisk = loadLiveQuota();
+    const profileSources = [
+      liveOnDisk?.gpt,
+      ...Object.values(liveOnDisk?.gptProfiles || {})
+    ].filter(Boolean);
+    for (const p of profileSources) {
+      if (!p.accountId) continue;
+      const pid = p.planId || resolveGptPlanKey(p.planType, p.planDisplayName);
+      if (pid) {
+        accountPlanMap.set(p.accountId, { planId: pid, planType: p.planType || pid });
+      }
+    }
+    const authOnDisk = loadCodexAuthInfo();
+    if (authOnDisk?.accountId && !accountPlanMap.has(authOnDisk.accountId)) {
+      const pid = resolveGptPlanKey(authOnDisk.planType);
+      if (pid) accountPlanMap.set(authOnDisk.accountId, { planId: pid, planType: authOnDisk.planType || pid });
+    }
+  } catch {}
+  const threadAccountMap = new Map();
+
   const stateDbPath = path.join(codexRoot, 'state_5.sqlite');
   if (fs.existsSync(stateDbPath)) {
     let db = null;
@@ -3623,6 +3794,15 @@ function scanAllGptSessions({ force = false } = {}) {
       const rows = db.prepare('SELECT * FROM threads').all();
       for (const r of rows) {
         if (!r.id) continue;
+        const threadAcctId = r.creator_account_id || null;
+        const acctMeta = threadAcctId ? accountPlanMap.get(threadAcctId) || null : null;
+        if (threadAcctId || acctMeta) {
+          threadAccountMap.set(r.id, {
+            accountId: threadAcctId,
+            planId: acctMeta?.planId || null,
+            planType: acctMeta?.planType || null
+          });
+        }
         // If a rollout JSONL file exists on disk for this thread, treat it as authoritative:
         // a rollout with 0 token_count events (e.g. forked/aborted thread inheriting parent's tokens_used)
         // must NOT fall through to synthesize a duplicate turn from r.tokens_used.
@@ -3660,7 +3840,7 @@ function scanAllGptSessions({ force = false } = {}) {
           continue;
         }
         const totalTok = Number(r.tokens_used || 0);
-        if (totalTok > 0 && !sessionMap.has(r.id)) {
+        if (Number.isSafeInteger(totalTok) && totalTok > 0 && !sessionMap.has(r.id)) {
           const tsIso = r.updated_at
             ? new Date(Number(r.updated_at) * 1000).toISOString()
             : new Date().toISOString();
@@ -3673,16 +3853,19 @@ function scanAllGptSessions({ force = false } = {}) {
           );
           // Fallback split calibrated from real Codex rollout transcripts (~96% cached, ~3.5% fresh input, ~0.5% output)
           const cacheReadTokens = Math.round(totalTok * 0.96);
-          const inputTokens = Math.round(totalTok * 0.035);
-          const outputTokens = Math.max(1, totalTok - cacheReadTokens - inputTokens);
+          const inputTokens = Math.min(totalTok - cacheReadTokens, Math.round(totalTok * 0.035));
+          const outputTokens = totalTok - cacheReadTokens - inputTokens;
           const turnBase = {
             id: `${r.id}_state_1`,
+            estimatedSplit: true,
             platform: 'gpt',
             surface: 'Codex Desktop',
             sessionId: r.id,
             timestamp: tsIso,
             model: mod,
-            serviceTier: defaultServiceTier,
+            serviceTier: 'default',
+            planType: acctMeta?.planType || null,
+            planId: acctMeta?.planId || null,
             disableLongContext: true,
             inputTokens,
             cacheCreationTokens: 0,
@@ -3705,6 +3888,9 @@ function scanAllGptSessions({ force = false } = {}) {
             projectLabel: formatWorkspaceLabel(cwd),
             title: cleanUserPreview(r.title || r.name || r.first_user_message) || `Codex ${r.id.slice(0, 8)}`,
             isSubagent: false,
+            planType: acctMeta?.planType || null,
+            planId: acctMeta?.planId || null,
+            accountId: threadAcctId,
             firstTimestamp: firstIso,
             lastTimestamp: tsIso,
             turns: [{ ...turnBase, ...cost }]
@@ -3740,7 +3926,7 @@ function scanAllGptSessions({ force = false } = {}) {
       let db = null;
       try {
         db = new DatabaseSync(logsDbPath, { open: true, readOnly: true });
-        const rows = db
+        const statement = db
           .prepare(
             `SELECT id, ts, ts_nanos, target, thread_id, feedback_log_body
              FROM logs
@@ -3752,8 +3938,8 @@ function scanAllGptSessions({ force = false } = {}) {
                  OR feedback_log_body LIKE '%ToolCall:%'
                )
              ORDER BY ts ASC, ts_nanos ASC, id ASC`
-          )
-          .all();
+          );
+        const rows = statement.iterate ? statement.iterate() : statement.all();
 
         const byThread = new Map();
         for (const r of rows) {
@@ -3874,6 +4060,7 @@ function scanAllGptSessions({ force = false } = {}) {
             const modelLabelStr = formatCodexModelWithEffort(step.model, step.effort);
             const turnBase = {
               id: `${st.threadId}_step_${step.id}`,
+              estimatedSplit: true,
               platform: 'gpt',
               surface: 'Codex Desktop',
               sessionId: st.threadId,
@@ -3928,7 +4115,26 @@ function scanAllGptSessions({ force = false } = {}) {
     if (Array.isArray(logSessions)) {
       for (const ls of logSessions) {
         if (!sessionMap.has(ls.sessionId)) {
-          sessionMap.set(ls.sessionId, ls);
+          const acctMeta = threadAccountMap.get(ls.sessionId);
+          if (acctMeta?.planId && !ls.planId) {
+            const enrichedTurns = (ls.turns || []).map(t => {
+              const updated = {
+                ...t,
+                planId: t.planId || acctMeta.planId,
+                planType: t.planType || acctMeta.planType
+              };
+              return { ...updated, ...calculateTurnCost(updated) };
+            });
+            sessionMap.set(ls.sessionId, {
+              ...ls,
+              planId: acctMeta.planId,
+              planType: acctMeta.planType,
+              accountId: acctMeta.accountId || null,
+              turns: enrichedTurns
+            });
+          } else {
+            sessionMap.set(ls.sessionId, ls);
+          }
         }
       }
     }
@@ -3938,6 +4144,415 @@ function scanAllGptSessions({ force = false } = {}) {
   scanStateCache.gpt.sessions = finalSessions;
   scanStateCache.gpt.scannedAt = Date.now();
   return finalSessions;
+}
+
+// 2.8 OMP CLI (`~/.omp/agent/sessions/**/*.jsonl` & `~/.omp/agent/agent.db`)
+// Routes openai-codex turns into `gpt` (shared OpenAI subscription) and google-ai-ultra turns into
+// `antigravity` with `isGeminiExtraSub: true` (isolated from Antigravity 5H/7D official quota pools).
+function getOmpRoot() {
+  const custom = process.env.OMP_HOME;
+  if (custom && String(custom).trim()) return path.resolve(String(custom).trim());
+  return path.join(HOME, '.omp');
+}
+
+function classifyOmpProvider(rawProvider = '', rawModel = '') {
+  const p = String(rawProvider || '').trim().toLowerCase();
+  const m = String(rawModel || '').trim().toLowerCase();
+
+  if (
+    p.includes('openai') ||
+    p.includes('codex') ||
+    p.includes('chatgpt') ||
+    (!p && (m.startsWith('gpt') || m.startsWith('o3') || m.startsWith('o4') || m.includes('codex')))
+  ) {
+    return {
+      platform: 'gpt',
+      isGeminiExtraSub: false,
+      billingSource: 'subscription',
+      codexClient: 'omp'
+    };
+  }
+
+  if (
+    p.includes('google') ||
+    p.includes('gemini') ||
+    p.includes('vertex') ||
+    (!p && m.includes('gemini'))
+  ) {
+    return {
+      platform: 'antigravity',
+      isGeminiExtraSub: true,
+      billingSource: 'gemini-extra-sub',
+      codexClient: null
+    };
+  }
+
+  if (
+    p.includes('anthropic') ||
+    p.includes('claude') ||
+    (!p && m.includes('claude'))
+  ) {
+    return {
+      platform: 'claude',
+      isGeminiExtraSub: false,
+      billingSource: 'subscription',
+      codexClient: null
+    };
+  }
+
+  return null;
+}
+
+function loadOmpAccountMeta(ompRoot) {
+  const meta = {
+    openai: null,
+    google: null
+  };
+  const dbPath = path.join(ompRoot, 'agent', 'agent.db');
+  if (!fs.existsSync(dbPath)) return meta;
+
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db
+      .prepare("SELECT key, value FROM cache WHERE key LIKE 'usage_cache:report:%'")
+      .all();
+    for (const r of rows) {
+      if (!r?.value) continue;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(r.value);
+      } catch {
+        continue;
+      }
+      const report = parsed?.value;
+      if (!report || typeof report !== 'object') continue;
+      const prov = String(report.provider || '').toLowerCase();
+      if (prov.includes('openai') || prov.includes('codex')) {
+        const fetchedAtMs = Number(report.fetchedAt || 0);
+        const fetchedIso = fetchedAtMs > 0 ? new Date(fetchedAtMs).toISOString() : null;
+        const planType = report.metadata?.planType ? String(report.metadata.planType).toLowerCase() : null;
+        const planId = planType ? (resolveGptPlanKey(planType) || planType) : null;
+        const accountId = report.metadata?.accountId || null;
+        const email = report.metadata?.email || null;
+
+        let fiveHour = null;
+        let sevenDay = null;
+        const limits = Array.isArray(report.limits) ? report.limits : [];
+        for (const lim of limits) {
+          const durMs = Number(lim?.window?.durationMs || 0);
+          const resetsAtMs = Number(lim?.window?.resetsAt || 0);
+          const amt = lim?.amount || {};
+          let usedPct = null;
+          if (typeof amt.used === 'number' && amt.unit === 'percent') {
+            usedPct = amt.used;
+          } else if (typeof amt.usedFraction === 'number') {
+            usedPct = Number((amt.usedFraction * 100).toFixed(2));
+          }
+          if (usedPct === null || !Number.isFinite(usedPct)) continue;
+          const winObj = {
+            used_percent: usedPct,
+            window_minutes: durMs > 0 ? Math.round(durMs / 60_000) : 0,
+            resets_at: resetsAtMs > 0 ? Math.floor(resetsAtMs / 1000) : null,
+            _ts: fetchedIso || ''
+          };
+          if (durMs >= GPT_WEEKLY_WINDOW_THRESHOLD_SEC * 1000) {
+            if (!sevenDay) sevenDay = winObj;
+          } else if (durMs > 0) {
+            if (!fiveHour) fiveHour = winObj;
+          }
+        }
+
+        const candidate = {
+          planType,
+          planId,
+          accountId,
+          email,
+          fetchedAtMs,
+          latestRateLimits: (fiveHour || sevenDay)
+            ? {
+                timestamp: fetchedIso || '',
+                planType,
+                planId,
+                fiveHour,
+                sevenDay,
+                hasFiveHourWindow: Boolean(fiveHour)
+              }
+            : null
+        };
+        if (!meta.openai || candidate.fetchedAtMs >= (meta.openai.fetchedAtMs || 0)) {
+          meta.openai = candidate;
+        }
+      }
+    }
+  } catch {
+    // Ignore locked/missing/incompatible agent.db gracefully
+  } finally {
+    try { db?.close(); } catch {}
+  }
+  return meta;
+}
+
+function parseOmpSessionJsonl(filePath, stat, ompMeta = null) {
+  const cacheKey = `omp:${filePath}`;
+  const metaSig = ompMeta?.openai ? `${ompMeta.openai.planId || ''}:${ompMeta.openai.fetchedAtMs || 0}` : '';
+  const cached = fileCache.get(cacheKey);
+  if (
+    cached &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.size === stat.size &&
+    cached.pricingVersion === ENGINE_VERSION &&
+    cached.ompParserVersion === OMP_PARSER_VERSION &&
+    (cached.dbSig || '') === metaSig
+  ) {
+    return cached.data;
+  }
+
+  let content;
+  try {
+    content = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return [];
+  }
+
+  const lines = content.split(/\r?\n/);
+  let rawSessionId = path.basename(filePath, '.jsonl');
+  let cwd = '';
+  let title = '';
+  let sessionFirstTs = '';
+  const seenTurnIds = new Set();
+  const turnsByPlatform = {
+    claude: [],
+    antigravity: [],
+    gpt: []
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+
+    if (obj.type === 'session') {
+      if (obj.id) rawSessionId = String(obj.id);
+      if (obj.cwd) cwd = String(obj.cwd);
+      if (obj.timestamp) sessionFirstTs = String(obj.timestamp);
+      continue;
+    }
+
+    if (obj.type === 'title' || obj.type === 'title_change') {
+      if (obj.title && typeof obj.title === 'string') {
+        title = obj.title.trim();
+      }
+      continue;
+    }
+
+    let provider = '';
+    let model = '';
+    let usage = null;
+    let stopReason = '';
+    let timestamp = obj.timestamp || '';
+    let durationMs = null;
+    let toolCallsCount = 0;
+    let turnId = obj.id ? String(obj.id) : `${i}`;
+
+    if (obj.type === 'message' && obj.message && obj.message.role === 'assistant' && obj.message.usage) {
+      const msg = obj.message;
+      provider = msg.provider || '';
+      model = msg.model || '';
+      usage = msg.usage;
+      stopReason = msg.stopReason || '';
+      if (!timestamp && msg.timestamp) {
+        timestamp = typeof msg.timestamp === 'number' ? new Date(msg.timestamp).toISOString() : String(msg.timestamp);
+      }
+      if (Array.isArray(msg.content)) {
+        for (const blk of msg.content) {
+          if (blk && (blk.type === 'toolCall' || blk.type === 'tool_use')) toolCallsCount += 1;
+        }
+      }
+    } else if (obj.type === 'model_usage' && obj.usage) {
+      provider = obj.provider || '';
+      model = obj.model || '';
+      usage = obj.usage;
+      stopReason = obj.stopReason || '';
+      if (typeof obj.duration === 'number' && obj.duration > 0) {
+        durationMs = obj.duration;
+      }
+    } else {
+      continue;
+    }
+
+    if (!usage || typeof usage !== 'object') continue;
+    const inputTokens = Math.max(0, Number(usage.input || 0));
+    const cacheReadTokens = Math.max(0, Number(usage.cacheRead || 0));
+    const cacheCreationTokens = Math.max(0, Number(usage.cacheWrite || 0));
+    const outputTokens = Math.max(0, Number(usage.output || 0));
+    const thinkingTokens = Math.max(0, Number(usage.reasoningTokens || 0));
+
+    if (inputTokens + cacheReadTokens + cacheCreationTokens + outputTokens <= 0) continue;
+    if (stopReason === 'aborted' && outputTokens <= 0 && inputTokens <= 0) continue;
+
+    const dedupeKey = `${obj.type}:${turnId}`;
+    if (seenTurnIds.has(dedupeKey)) continue;
+    seenTurnIds.add(dedupeKey);
+
+    const route = classifyOmpProvider(provider, model);
+    if (!route) continue;
+
+    if (!timestamp) {
+      timestamp = sessionFirstTs || new Date(stat.mtimeMs).toISOString();
+    }
+
+    const planType = route.platform === 'gpt' ? (ompMeta?.openai?.planType || null) : null;
+    const planId = route.platform === 'gpt' ? (ompMeta?.openai?.planId || null) : null;
+
+    let tps = null;
+    if (durationMs && durationMs >= 300 && outputTokens >= 15) {
+      const calcTps = outputTokens / (durationMs / 1000);
+      if (Number.isFinite(calcTps) && calcTps > 0 && calcTps < 2000) {
+        tps = Number(calcTps.toFixed(1));
+      }
+    }
+
+    const turnBase = {
+      id: `omp:${rawSessionId}:${turnId}`,
+      platform: route.platform,
+      surface: 'OMP CLI',
+      sessionId: `omp:${rawSessionId}:${route.platform}`,
+      timestamp,
+      model: model || provider || 'unknown',
+      provider: provider || null,
+      inputTokens,
+      cacheCreationTokens,
+      cacheReadTokens,
+      outputTokens,
+      thinkingTokens,
+      toolCallsCount,
+      durationMs,
+      tps,
+      isExternalApi: false,
+      isGeminiExtraSub: route.isGeminiExtraSub,
+      billingSource: route.billingSource,
+      ...(route.platform === 'gpt' ? { planType, planId } : {})
+    };
+
+    const cost = calculateTurnCost(turnBase);
+    turnsByPlatform[route.platform].push({
+      ...turnBase,
+      ...cost
+    });
+  }
+
+  const sessions = [];
+  const projLabel = formatWorkspaceLabel(cwd);
+  const fallbackTitle = title || `OMP: ${projLabel}`;
+
+  for (const plat of ['claude', 'antigravity', 'gpt']) {
+    const platTurns = turnsByPlatform[plat];
+    if (platTurns.length === 0) continue;
+    platTurns.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    const firstTs = platTurns[0].timestamp || sessionFirstTs || new Date(stat.mtimeMs).toISOString();
+    const lastTs = platTurns[platTurns.length - 1].timestamp || firstTs;
+
+    const sessObj = {
+      sessionId: `omp:${rawSessionId}:${plat}`,
+      platform: plat,
+      surface: 'OMP CLI',
+      projectPath: cwd,
+      projectLabel: projLabel,
+      title: fallbackTitle,
+      firstTimestamp: firstTs,
+      lastTimestamp: lastTs,
+      turns: platTurns
+    };
+
+    if (plat === 'antigravity') {
+      sessObj.isGeminiExtraSub = true;
+      sessObj.billingSource = 'gemini-extra-sub';
+    } else if (plat === 'gpt') {
+      sessObj.codexClient = 'omp';
+      sessObj.planType = ompMeta?.openai?.planType || null;
+      sessObj.planId = ompMeta?.openai?.planId || null;
+    }
+
+    sessions.push(sessObj);
+  }
+
+  setFileCacheEntry(cacheKey, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    pricingVersion: ENGINE_VERSION,
+    ompParserVersion: OMP_PARSER_VERSION,
+    dbSig: metaSig,
+    data: sessions
+  });
+  return sessions;
+}
+
+export function scanAllOmpSessions({ force = false, maxAgeMs = 6000 } = {}) {
+  const ompRoot = getOmpRoot();
+  const now = Date.now();
+  if (
+    !force &&
+    scanStateCache.omp.sessions &&
+    scanStateCache.omp.root === ompRoot &&
+    now >= scanStateCache.omp.scannedAt &&
+    now - scanStateCache.omp.scannedAt < maxAgeMs
+  ) {
+    return scanStateCache.omp.sessions;
+  }
+
+  const grouped = { claude: [], antigravity: [], gpt: [] };
+  const sessionsRoot = path.join(ompRoot, 'agent', 'sessions');
+  if (!fs.existsSync(sessionsRoot)) {
+    scanStateCache.omp = { scannedAt: now, root: ompRoot, sessions: grouped, fileMeta: new Map() };
+    return grouped;
+  }
+
+  const ompMeta = loadOmpAccountMeta(ompRoot);
+  const stack = [sessionsRoot];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      const fullPath = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(fullPath);
+      } else if (ent.isFile() && ent.name.endsWith('.jsonl')) {
+        let stat;
+        try {
+          stat = fs.statSync(fullPath);
+        } catch {
+          continue;
+        }
+        const parsedList = parseOmpSessionJsonl(fullPath, stat, ompMeta);
+        for (const sess of parsedList) {
+          if (grouped[sess.platform]) grouped[sess.platform].push(sess);
+        }
+      }
+    }
+  }
+
+  // Attach OMP's cached openai-codex rate limits to the latest OMP GPT session so Codex fallback quota stays fresh
+  if (grouped.gpt.length > 0 && ompMeta?.openai?.latestRateLimits) {
+    grouped.gpt.sort((a, b) => (b.lastTimestamp || '').localeCompare(a.lastTimestamp || ''));
+    grouped.gpt[0] = {
+      ...grouped.gpt[0],
+      latestRateLimits: ompMeta.openai.latestRateLimits
+    };
+  }
+
+  scanStateCache.omp = { scannedAt: Date.now(), root: ompRoot, sessions: grouped, fileMeta: new Map() };
+  return grouped;
 }
 
 // 3. Official Local Quota Discovery: Claude Desktop `plan-usage-history.json` + `.claude.json`
@@ -4732,7 +5347,8 @@ const DAY_MS = 24 * 3600 * 1000;
 let activeTimezoneId = 'Asia/Shanghai';
 
 function normalizeTimezoneId(tz) {
-  if (!tz) return 'Asia/Shanghai';
+  if (!tz || tz === 'Asia/Shanghai') return 'Asia/Shanghai';
+  if (tz === 'America/New_York') return 'America/New_York';
   const s = String(tz).trim().toLowerCase();
   if (s === 'et' || s === 'us-east' || s === 'est' || s === 'edt' || s.includes('new_york') || s.includes('america')) {
     return 'America/New_York';
@@ -4773,13 +5389,39 @@ function toTzShiftedDate(msOrIso, tz = activeTimezoneId) {
   return new Date(ts + getTzOffsetMsAt(ts, tz));
 }
 
+let _lastDayTz = '';
+let _lastDayStartMs = NaN;
+let _lastDayEndMs = NaN;
+let _lastDayStr = '';
+
+function getLocalDateAndHour(ts, tz = activeTimezoneId) {
+  const norm = normalizeTimezoneId(tz);
+  if (norm === _lastDayTz && ts >= _lastDayStartMs && ts < _lastDayEndMs) {
+    return { dayKey: _lastDayStr, hour: Math.floor((ts - _lastDayStartMs) / 3600_000) };
+  }
+  const offsetMs = getTzOffsetMsAt(ts, norm);
+  const shifted = new Date(ts + offsetMs);
+  const yyyy = shifted.getUTCFullYear();
+  const mm = shifted.getUTCMonth();
+  const dd = shifted.getUTCDate();
+  const dayStr = `${yyyy}-${mm < 9 ? '0' : ''}${mm + 1}-${dd < 10 ? '0' : ''}${dd}`;
+  const hour = shifted.getUTCHours();
+  const dayStartMs = Date.UTC(yyyy, mm, dd, 0, 0, 0, 0) - offsetMs;
+  const dayEndMs = dayStartMs + DAY_MS;
+  // For DST zones (America/New_York), only cache when offset is identical at both ends of the day
+  if (norm === 'Asia/Shanghai' || getTzOffsetMsAt(dayEndMs - 1, norm) === offsetMs && getTzOffsetMsAt(dayStartMs, norm) === offsetMs) {
+    _lastDayTz = norm;
+    _lastDayStartMs = dayStartMs;
+    _lastDayEndMs = dayEndMs;
+    _lastDayStr = dayStr;
+  }
+  return { dayKey: dayStr, hour };
+}
+
 function toLocalDateStr(msOrIso, tz = activeTimezoneId) {
-  const d = toTzShiftedDate(msOrIso, tz);
-  if (!d) return '';
-  const yyyy = d.getUTCFullYear();
-  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(d.getUTCDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
+  const ts = typeof msOrIso === 'number' ? msOrIso : Date.parse(msOrIso);
+  if (Number.isNaN(ts)) return '';
+  return getLocalDateAndHour(ts, tz).dayKey;
 }
 
 function toLocalHM(msOrIso, tz = activeTimezoneId) {
@@ -4828,7 +5470,8 @@ function buildWeeklyDailyBreakdown({
   fiveHourBudgetUsd,
   nowMs,
   startGraceMs = 45 * 1000,
-  resetInfo = null
+  resetInfo = null,
+  officialQuotaPoints = null
 }) {
   const FIVE_H_MS = 5 * 3600 * 1000;
   const SEVEN_D_MS = 7 * 24 * 3600 * 1000;
@@ -4924,7 +5567,8 @@ function buildWeeklyDailyBreakdown({
     }
   }
 
-  // 4. Compute raw weekly quota % per day (calibrated so sum across cycle days equals `sevenDayUsedPct`)
+  // 4. Compute raw weekly quota % per day (prefer official daily rate_limits trajectory when available;
+  //    otherwise distribute `sevenDayUsedPct` proportionally by API cost across cycle days)
   const totalCycleCostUsd = cycleTurns.reduce((s, t) => s + t.totalCostUsd, 0);
   const targetWeekUsedPct = Math.max(0, Number(sevenDayUsedPct || 0));
   const hasValid7dBudget = typeof sevenDayBudgetUsd === 'number' && Number.isFinite(sevenDayBudgetUsd) && sevenDayBudgetUsd > 0;
@@ -4932,16 +5576,106 @@ function buildWeeklyDailyBreakdown({
   const safe7dBudget = hasValid7dBudget ? sevenDayBudgetUsd : null;
   const safe5hBudget = hasValid5hBudget ? fiveHourBudgetUsd : null;
 
+  for (const d of dayList) {
+    d.metrics = sumTurnMetrics(d.turnsList);
+    d.rawWeeklyPct = 0;
+  }
+
+  let usedOfficialDailyPoints = false;
+  if (Array.isArray(officialQuotaPoints) && officialQuotaPoints.length > 0 && targetWeekUsedPct > 0) {
+    const validPoints = officialQuotaPoints
+      .filter(
+        p =>
+          p &&
+          Number.isFinite(p.ts) &&
+          Number.isFinite(p.usedPct) &&
+          p.ts >= effStartMs - START_GRACE_MS &&
+          p.ts <= effEndMs + 60_000
+      )
+      .sort((a, b) => a.ts - b.ts);
+
+    if (validPoints.length > 0) {
+      const dayObservedMax = dayList.map(d => {
+        if (d.isFuture) return null;
+        let maxPct = null;
+        for (const p of validPoints) {
+          if (p.ts >= d.sliceStartMs && p.ts <= d.sliceEndMs) {
+            if (maxPct === null || p.usedPct > maxPct) maxPct = p.usedPct;
+          }
+        }
+        return maxPct;
+      });
+
+      const anchors = [{ idx: -1, cumPct: 0 }];
+      let runningMax = 0;
+      for (let i = 0; i < dayList.length; i++) {
+        if (dayObservedMax[i] === null) continue;
+        const clamped = Math.min(targetWeekUsedPct, Math.max(runningMax, dayObservedMax[i]));
+        runningMax = clamped;
+        anchors.push({ idx: i, cumPct: clamped });
+      }
+
+      if (anchors.length > 1) {
+        let lastActiveIdx = -1;
+        for (let i = dayList.length - 1; i >= 0; i--) {
+          if (!dayList[i].isFuture && dayList[i].metrics.turns > 0) {
+            lastActiveIdx = i;
+            break;
+          }
+        }
+        if (lastActiveIdx < 0) {
+          for (let i = dayList.length - 1; i >= 0; i--) {
+            if (!dayList[i].isFuture) {
+              lastActiveIdx = i;
+              break;
+            }
+          }
+        }
+        if (runningMax < targetWeekUsedPct && lastActiveIdx >= 0) {
+          const lastAnchor = anchors[anchors.length - 1];
+          if (lastAnchor.idx >= lastActiveIdx) {
+            lastAnchor.cumPct = targetWeekUsedPct;
+          } else {
+            anchors.push({ idx: lastActiveIdx, cumPct: targetWeekUsedPct });
+          }
+        }
+
+        for (let k = 1; k < anchors.length; k++) {
+          const prevA = anchors[k - 1];
+          const currA = anchors[k];
+          const deltaPct = Math.max(0, currA.cumPct - prevA.cumPct);
+          const spanStart = prevA.idx + 1;
+          const spanEnd = currA.idx;
+          if (spanStart > spanEnd) continue;
+          if (spanStart === spanEnd) {
+            dayList[spanEnd].rawWeeklyPct = deltaPct;
+          } else {
+            let spanCost = 0;
+            for (let i = spanStart; i <= spanEnd; i++) spanCost += dayList[i].metrics.costUsd;
+            if (spanCost > 0) {
+              for (let i = spanStart; i <= spanEnd; i++) {
+                dayList[i].rawWeeklyPct = (dayList[i].metrics.costUsd / spanCost) * deltaPct;
+              }
+            } else {
+              dayList[spanEnd].rawWeeklyPct = deltaPct;
+            }
+          }
+        }
+        usedOfficialDailyPoints = true;
+      }
+    }
+  }
+
   let rawPctSum = 0;
   for (const d of dayList) {
-    const metrics = sumTurnMetrics(d.turnsList);
-    d.metrics = metrics;
-    if (totalCycleCostUsd > 0 && targetWeekUsedPct > 0) {
-      d.rawWeeklyPct = (metrics.costUsd / totalCycleCostUsd) * targetWeekUsedPct;
-    } else if (safe7dBudget) {
-      d.rawWeeklyPct = Math.min(100, (metrics.costUsd / safe7dBudget) * 100);
-    } else {
-      d.rawWeeklyPct = 0;
+    if (!usedOfficialDailyPoints) {
+      if (totalCycleCostUsd > 0 && targetWeekUsedPct > 0) {
+        d.rawWeeklyPct = (d.metrics.costUsd / totalCycleCostUsd) * targetWeekUsedPct;
+      } else if (safe7dBudget) {
+        d.rawWeeklyPct = Math.min(100, (d.metrics.costUsd / safe7dBudget) * 100);
+      } else {
+        d.rawWeeklyPct = 0;
+      }
     }
     rawPctSum += d.rawWeeklyPct;
   }
@@ -5035,6 +5769,7 @@ function buildWeeklyDailyBreakdown({
     resetSource: resetInfo?.source || 'official',
     resetAt: resetInfo?.resetAt || null,
     resetNote: resetInfo?.note || null,
+    dailyQuotaSource: usedOfficialDailyPoints ? 'official_samples' : 'cost_proportional',
     totalWeeklyUsedPct: Number(targetWeekUsedPct.toFixed(1)),
     remainingWeeklyPct: Number(Math.max(0, 100 - targetWeekUsedPct).toFixed(1)),
     activeDaysCount,
@@ -5136,10 +5871,33 @@ function buildWeeklyHistoryCycles({
 
   const dedupOff = [];
   for (const o of rawOff) {
+    // Merge repeated plan_switch archives belonging to the same plan & same natural cycle
+    if (o.resetMode === 'plan_switch' && Number.isFinite(o.naturalResetsAtMs)) {
+      const sameSwitchIdx = dedupOff.findIndex(
+        e =>
+          e.resetMode === 'plan_switch' &&
+          Number.isFinite(e.naturalResetsAtMs) &&
+          Math.abs(e.naturalResetsAtMs - o.naturalResetsAtMs) <= 2 * 3600 * 1000 &&
+          ((!e.planId && !o.planId) || e.planId === o.planId)
+      );
+      if (sameSwitchIdx >= 0) {
+        const target = dedupOff[sameSwitchIdx];
+        if (o.usedPct !== null && (target.usedPct === null || o.usedPct >= target.usedPct)) {
+          target.usedPct = o.usedPct;
+          target.sourceLabel = o.sourceLabel;
+        }
+        target.endMs = Math.max(target.endMs, o.endMs);
+        target.startMs = Math.min(target.startMs, o.startMs);
+        continue;
+      }
+    }
+
     const prev = dedupOff.at(-1);
+    const samePlan = !prev || ((!prev.planId && !o.planId) || prev.planId === o.planId);
     const bothAreNormal = prev && !prev.isResetArchive && !o.isResetArchive;
     const sameCloseSegment =
       prev &&
+      samePlan &&
       Math.abs(o.endMs - prev.endMs) <= (bothAreNormal ? 2 * 3600 * 1000 : 15 * 60 * 1000) &&
       (bothAreNormal || Math.abs(o.startMs - prev.startMs) <= 15 * 60 * 1000);
 
@@ -5160,7 +5918,10 @@ function buildWeeklyHistoryCycles({
       dedupOff.push({ ...o });
     }
   }
+  dedupOff.sort((a, b) => a.endMs - b.endMs);
   for (let i = 1; i < dedupOff.length; i++) {
+    const samePlan = (!dedupOff[i].planId && !dedupOff[i - 1].planId) || dedupOff[i].planId === dedupOff[i - 1].planId;
+    if (!samePlan) continue;
     const gapMs = dedupOff[i].startMs - dedupOff[i - 1].endMs;
     if (gapMs < 0 || gapMs <= SMALL_GAP_ABSORB_MS) {
       dedupOff[i].startMs = dedupOff[i - 1].endMs;
@@ -5194,14 +5955,16 @@ function buildWeeklyHistoryCycles({
   };
 
   let cursorMs = effCurrentStartMs;
+  let lastWindowPlanId = null;
   for (let i = dedupOff.length - 1; i >= 0; i--) {
     const o = dedupOff[i];
-    const effEnd = Math.min(o.endMs, cursorMs);
+    const samePlanAsCursor = !lastWindowPlanId || !o.planId || o.planId === lastWindowPlanId;
+    const effEnd = samePlanAsCursor ? Math.min(o.endMs, cursorMs) : Math.min(o.endMs, effCurrentStartMs);
     const gapMs = cursorMs - effEnd;
-    if (gapMs > SMALL_GAP_ABSORB_MS) {
+    if (samePlanAsCursor && gapMs > SMALL_GAP_ABSORB_MS) {
       pushBackwardSlices(effEnd, cursorMs, true);
     }
-    const windowEnd = gapMs > 0 && gapMs <= SMALL_GAP_ABSORB_MS ? cursorMs : effEnd;
+    const windowEnd = samePlanAsCursor && gapMs > 0 && gapMs <= SMALL_GAP_ABSORB_MS ? cursorMs : effEnd;
     if (windowEnd > o.startMs + 15_000) {
       windows.push({
         startMs: o.startMs,
@@ -5218,7 +5981,10 @@ function buildWeeklyHistoryCycles({
         planDisplayName: o.planDisplayName || null
       });
     }
-    cursorMs = Math.min(cursorMs, o.startMs);
+    if (o.startMs < cursorMs) {
+      cursorMs = o.startMs;
+      lastWindowPlanId = o.planId || lastWindowPlanId;
+    }
   }
 
   const earliestTurnTs = pastTurns[0]?.ts;
@@ -5226,24 +5992,38 @@ function buildWeeklyHistoryCycles({
     pushBackwardSlices(earliestTurnTs - 1, cursorMs, false);
   }
 
-  // Sort newest-first and assign each past turn to at most one cycle
+  // Sort newest-first and assign each past turn to at most one cycle (respecting planId isolation when tagged)
   windows.sort((a, b) => b.endMs - a.endMs);
+  const hasPlanTaggedPastTurns = pastTurns.some(t => Boolean(t.planId));
   const assignedTurns = new Set();
   const cycles = [];
 
+  // pastTurns is sorted ascending by ts; binary-search each window's lower bound to avoid O(W * N) full scans
+  const lowerBoundTs = targetMs => {
+    let lo = 0;
+    let hi = pastTurns.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (pastTurns[mid].ts < targetMs) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+
   for (const w of windows) {
     const winGrace = w.isResetArchive ? 0 : START_GRACE_MS;
-    const wt = pastTurns.filter(t => {
-      if (assignedTurns.has(t)) return false;
-      if (t.ts >= w.startMs - winGrace && t.ts < w.endMs) {
-        assignedTurns.add(t);
-        return true;
-      }
-      return false;
-    });
+    const minTs = w.startMs - winGrace;
+    const wt = [];
+    for (let idx = lowerBoundTs(minTs); idx < pastTurns.length; idx++) {
+      const t = pastTurns[idx];
+      if (t.ts >= w.endMs) break;
+      if (assignedTurns.has(t)) continue;
+      if (w.planId && hasPlanTaggedPastTurns && t.planId && t.planId !== w.planId) continue;
+      assignedTurns.add(t);
+      wt.push(t);
+    }
     if (wt.length === 0 && !w.isOfficial) continue;
 
-    wt.sort((a, b) => a.ts - b.ts);
     const metrics = sumTurnMetrics(wt);
     const activeDaySet = new Set();
     let fiveHourWindowsCount = 0;
@@ -6273,9 +7053,11 @@ function computeAntigravityQuota(allTurns, settings, liveQuotaEntry, quotaHistor
   }
   sortedTurns.sort((a, b) => a.ts - b.ts);
 
-  // Exclude external API / Vertex AI / local gateway calls from Antigravity subscription quota pools
+  // Exclude external API / Vertex AI / local gateway calls and OMP Gemini extra-subscription calls
+  // from Antigravity subscription quota pools so official 5H/7D inference stays pure.
   const externalTurns = sortedTurns.filter(t => Boolean(t.isExternalApi));
-  const subscriptionTurns = sortedTurns.filter(t => !t.isExternalApi);
+  const geminiExtraSubTurns = sortedTurns.filter(t => Boolean(t.isGeminiExtraSub) && !t.isExternalApi);
+  const subscriptionTurns = sortedTurns.filter(t => !t.isExternalApi && !t.isGeminiExtraSub);
 
   // Separate subscription turns into Gemini native pool vs Third-Party (Claude & GPT) pool
   const geminiTurns = subscriptionTurns.filter(t => !isThirdPartyAgyModel(t.model));
@@ -6426,6 +7208,10 @@ function computeAntigravityQuota(allTurns, settings, liveQuotaEntry, quotaHistor
   const extStats5h = sumTurnMetrics(externalTurns.filter(t => t.ts >= cycle5hStartMs - START_GRACE_MS));
   const extStats7d = sumTurnMetrics(externalTurns.filter(t => t.ts >= cycle7dStartMs - gemResolved.startGraceMs));
   const extStats30d = sumTurnMetrics(externalTurns.filter(t => t.ts >= nowMs - THIRTY_D_MS));
+
+  const extraSubStats5h = sumTurnMetrics(geminiExtraSubTurns.filter(t => t.ts >= nowMs - FIVE_H_MS));
+  const extraSubStats7d = sumTurnMetrics(geminiExtraSubTurns.filter(t => t.ts >= nowMs - SEVEN_D_MS));
+  const extraSubStats30d = sumTurnMetrics(geminiExtraSubTurns.filter(t => t.ts >= nowMs - THIRTY_D_MS));
 
   // --- 2. Third-Party Pool ("Claude and GPT models": 5h & 7d Weekly) ---
   let tp5hStartMs = null;
@@ -6724,6 +7510,11 @@ function computeAntigravityQuota(allTurns, settings, liveQuotaEntry, quotaHistor
       fiveHour: extStats5h,
       sevenDay: extStats7d,
       thirtyDay: extStats30d
+    },
+    geminiExtraSub: {
+      fiveHour: extraSubStats5h,
+      sevenDay: extraSubStats7d,
+      thirtyDay: extraSubStats30d
     }
   };
 }
@@ -6770,7 +7561,157 @@ function gptProfileWindow(saved, observed, savedObservedAt = null) {
   };
 }
 
-function buildGptProfileWeek(profile, sortedTurns, historyRecords, sessionSamples, nowMs) {
+function estimateExactGptWeeklyPct({
+  officialIntPct,
+  turns7d = [],
+  officialPoints = [],
+  cycleStartMs = null,
+  startGraceMs = 45 * 1000,
+  fallbackBudgetUsd = null,
+  latestObservedTsMs = null
+}) {
+  if (typeof officialIntPct !== 'number' || !Number.isFinite(officialIntPct)) return null;
+  const nativeInt = Math.max(0, Math.min(100, Math.round(officialIntPct)));
+  if (nativeInt >= 100) {
+    return {
+      exactPct: 100,
+      displayPct: 100,
+      nativeIntPct: 100,
+      usdPer1Pct: null,
+      inBucketCostUsd: 0,
+      exactPoints: officialPoints
+    };
+  }
+
+  const effStartMs = Number.isFinite(cycleStartMs) ? cycleStartMs - Math.max(0, startGraceMs) : 0;
+  const validPts = (Array.isArray(officialPoints) ? officialPoints : [])
+    .filter(p => p && Number.isFinite(p.ts) && Number.isFinite(p.usedPct) && p.ts >= effStartMs)
+    .sort((a, b) => a.ts - b.ts);
+
+  const sumCostBetween = (fromTs, toTs, inclusiveFrom = false) => {
+    let sum = 0;
+    for (let i = 0; i < turns7d.length; i++) {
+      const t = turns7d[i];
+      if (inclusiveFrom ? t.ts < fromTs : t.ts <= fromTs) continue;
+      if (t.ts > toTs) break;
+      sum += t.totalCostUsd || 0;
+    }
+    return sum;
+  };
+
+  const jumps = [];
+  let highWater = null;
+  for (const p of validPts) {
+    const v = Math.round(p.usedPct);
+    if (highWater === null) {
+      highWater = v;
+      continue;
+    }
+    if (v > highWater) {
+      jumps.push({ from: highWater, to: v, delta: v - highWater, ts: p.ts });
+      highWater = v;
+    }
+  }
+
+  const fullJumpSamples = [];
+  let zeroToOneRate = null;
+  for (let i = 0; i < jumps.length; i++) {
+    const j = jumps[i];
+    const prevTs = i > 0 ? jumps[i - 1].ts : effStartMs;
+    const segCost = sumCostBetween(prevTs, j.ts, i === 0);
+    if (segCost <= 0) continue;
+    if (j.from >= 1) {
+      j.usdPer1Pct = segCost / j.delta;
+      fullJumpSamples.push({ cost: segCost, span: j.delta, rate: j.usdPer1Pct });
+    } else if (j.from === 0) {
+      const span = j.to === 1 ? 0.5 : (j.to - 0.5);
+      if (span > 0) {
+        j.usdPer1Pct = segCost / span;
+        if (j.to === 1) zeroToOneRate = j.usdPer1Pct;
+        else fullJumpSamples.push({ cost: segCost, span, rate: j.usdPer1Pct });
+      }
+    }
+  }
+
+  let usdPer1Pct = null;
+  if (fullJumpSamples.length > 0) {
+    const recent = fullJumpSamples.slice(-3);
+    const recentCost = recent.reduce((s, r) => s + r.cost, 0);
+    const recentSpan = recent.reduce((s, r) => s + r.span, 0);
+    if (recentCost > 0 && recentSpan > 0) usdPer1Pct = recentCost / recentSpan;
+  } else if (zeroToOneRate && zeroToOneRate > 0) {
+    usdPer1Pct = zeroToOneRate;
+  } else if (typeof fallbackBudgetUsd === 'number' && Number.isFinite(fallbackBudgetUsd) && fallbackBudgetUsd > 0) {
+    usdPer1Pct = fallbackBudgetUsd / 100;
+  }
+
+  const clampInRoundBucket = (val, n) => {
+    const lo = n === 0 ? 0 : Math.max(0, n - 0.5);
+    const hi = n === 0 ? 0.49 : Math.min(99.9, n + 0.49);
+    return Math.max(lo, Math.min(hi, val));
+  };
+
+  let exactPct = nativeInt;
+  let inBucketCostUsd = 0;
+
+  const landingJump = [...jumps].reverse().find(j => j.to === nativeInt) || null;
+  if (nativeInt === 0) {
+    inBucketCostUsd = sumCostBetween(effStartMs, Infinity, true);
+    if (usdPer1Pct && usdPer1Pct > 0 && inBucketCostUsd > 0) {
+      exactPct = clampInRoundBucket(inBucketCostUsd / usdPer1Pct, 0);
+    } else {
+      exactPct = 0;
+    }
+  } else if (landingJump && landingJump.delta === 1) {
+    inBucketCostUsd = sumCostBetween(landingJump.ts, Infinity, false);
+    const baseAtJump = nativeInt - 0.5;
+    exactPct = usdPer1Pct && usdPer1Pct > 0
+      ? clampInRoundBucket(baseAtJump + inBucketCostUsd / usdPer1Pct, nativeInt)
+      : baseAtJump;
+  } else if (landingJump && landingJump.delta > 1) {
+    inBucketCostUsd = sumCostBetween(landingJump.ts, Infinity, false);
+    exactPct = usdPer1Pct && usdPer1Pct > 0 && inBucketCostUsd > 0
+      ? clampInRoundBucket(nativeInt + inBucketCostUsd / usdPer1Pct, nativeInt)
+      : nativeInt;
+  } else if (Number.isFinite(latestObservedTsMs) && usdPer1Pct && usdPer1Pct > 0) {
+    inBucketCostUsd = sumCostBetween(latestObservedTsMs, Infinity, false);
+    exactPct = inBucketCostUsd > 0
+      ? clampInRoundBucket(nativeInt + inBucketCostUsd / usdPer1Pct, nativeInt)
+      : nativeInt;
+  }
+
+  const exactPoints = validPts.map(p => {
+    const v = Math.round(p.usedPct);
+    const j = jumps.find(x => x.to === v && x.delta === 1 && p.ts >= x.ts);
+    const rate = j?.usdPer1Pct || usdPer1Pct;
+    if (v === 0) {
+      const c = sumCostBetween(effStartMs, p.ts, true);
+      const est = rate && rate > 0 ? clampInRoundBucket(c / rate, 0) : 0;
+      return { ...p, usedPct: Number(est.toFixed(2)) };
+    }
+    if (j) {
+      const c = sumCostBetween(j.ts, p.ts, false);
+      const est = rate && rate > 0
+        ? clampInRoundBucket((v - 0.5) + c / rate, v)
+        : (v - 0.5);
+      return { ...p, usedPct: Number(est.toFixed(2)) };
+    }
+    return p;
+  });
+
+  const exactRounded2 = Number(exactPct.toFixed(2));
+  const displayPct = Number(exactPct.toFixed(1));
+  return {
+    exactPct: exactRounded2,
+    displayPct,
+    nativeIntPct: nativeInt,
+    usdPer1Pct: usdPer1Pct ? Number(usdPer1Pct.toFixed(2)) : null,
+    inBucketCostUsd: Number(inBucketCostUsd.toFixed(2)),
+    exactPoints
+  };
+}
+
+function buildGptProfileWeek(profile, sortedTurns, historyRecords, sessionSamples, nowMs, weeklyQuotaPoints = []) {
   const window = profile.sevenDay;
   const resetsAtMs = parseResetTimestampMs(window?.resetsAt);
   if (!Number.isFinite(resetsAtMs)) return window;
@@ -6782,6 +7723,18 @@ function buildGptProfileWeek(profile, sortedTurns, historyRecords, sessionSample
       if (sample.planId !== profile.planId || sample.codexClient !== profile.codexClient) continue;
       officialHistory.push({ resetsAt: sample.resets_at, usedPercentage: sample.used_percent, source: 'Codex 会话记录' });
     }
+  }
+  const profileOfficialPoints = [];
+  if (Array.isArray(weeklyQuotaPoints)) {
+    for (const pt of weeklyQuotaPoints) {
+      if (!pt || !Number.isFinite(pt.resetsAtMs) || Math.abs(pt.resetsAtMs - resetsAtMs) > 15 * 60_000) continue;
+      if (pt.planId && profile.planId && pt.planId !== profile.planId) continue;
+      profileOfficialPoints.push(pt);
+    }
+  }
+  const winAsOfMs = parseResetTimestampMs(window.asOf);
+  if (Number.isFinite(winAsOfMs) && typeof window.usedPercentage === 'number') {
+    profileOfficialPoints.push({ ts: winAsOfMs, usedPct: window.usedPercentage, resetsAtMs, planId: profile.planId });
   }
   const { fiveHourBudgetUsd, sevenDayBudgetUsd } = profile;
   const stats = sumTurnMetrics(sortedTurns.filter(t => t.ts >= cycleStartMs - 45_000 && t.ts < resetsAtMs));
@@ -6796,7 +7749,8 @@ function buildGptProfileWeek(profile, sortedTurns, historyRecords, sessionSample
       sevenDayUsedPct: window.usedPercentage,
       sevenDayBudgetUsd,
       fiveHourBudgetUsd,
-      nowMs
+      nowMs,
+      officialQuotaPoints: profileOfficialPoints
     }) : null,
     weeklyHistory: buildWeeklyHistoryCycles({
       sortedTurns,
@@ -7111,6 +8065,43 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     fiveHourUsedPct = Math.min(100, (stats5h.costUsd / est5h) * 100);
   }
 
+  // Pre-collect official 7D trajectory points for current cycle so we can interpolate exact 0.1% progress
+  const preOv = gptResetRec?.activeOverride || null;
+  const preOvResetMs = preOv?.source === 'auto' && preOv?.resetAt ? Date.parse(preOv.resetAt) : NaN;
+  const preOvNatMs = preOv?.source === 'auto' && preOv?.naturalResetsAt ? Date.parse(preOv.naturalResetsAt) : NaN;
+  const preEffStartMs =
+    Number.isFinite(preOvResetMs) && Number.isFinite(preOvNatMs) && nowMs < preOvNatMs
+      ? preOvResetMs
+      : base7dStartMs;
+  const preGraceMs =
+    Number.isFinite(preOvResetMs) && Number.isFinite(preOvNatMs) && nowMs < preOvNatMs
+      ? 1000
+      : START_GRACE_MS;
+
+  const rawCycleOfficialPoints = [];
+  if (Number.isFinite(base7dResetsAtMs) && !activePlanIsAmbiguous) {
+    for (const pt of gptHistoryInputs.rolloutWeeklyPoints || []) {
+      if (!pt || !Number.isFinite(pt.resetsAtMs) || Math.abs(pt.resetsAtMs - base7dResetsAtMs) > 15 * 60_000) continue;
+      if (pt.planId && pt.planId !== plan.id) continue;
+      rawCycleOfficialPoints.push(pt);
+    }
+  }
+
+  const gptExactEst =
+    base7dIsOfficial && typeof base7dUsedPct === 'number' && !activePlanIsAmbiguous
+      ? estimateExactGptWeeklyPct({
+          officialIntPct: base7dUsedPct,
+          turns7d: activePlanTurns.filter(t => t.ts >= preEffStartMs - preGraceMs),
+          officialPoints: rawCycleOfficialPoints,
+          cycleStartMs: preEffStartMs,
+          startGraceMs: preGraceMs,
+          fallbackBudgetUsd: gptHist7dBudget || plan.sevenDayBudgetUsd,
+          latestObservedTsMs: base7dAsOfMs
+        })
+      : null;
+
+  const officialInt7dPct = base7dIsOfficial && typeof base7dUsedPct === 'number' ? Math.round(base7dUsedPct) : null;
+
   // Step D: Resolve active reset overrides (in_cycle vs recalculate) and compute 7d metrics
   const gptResolved = resolveWeeklyCycleWithResets({
     poolKey: 'gpt',
@@ -7118,7 +8109,9 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     windowMs: base7dWindowMs,
     baseCycleStartMs: base7dStartMs,
     baseResetsAtMs: base7dResetsAtMs,
-    baseUsedPct: base7dUsedPct,
+    baseUsedPct: gptExactEst ? gptExactEst.displayPct : base7dUsedPct,
+    baseUsedExact: gptExactEst ? gptExactEst.exactPct : null,
+    baseNativeRemPct: officialInt7dPct !== null ? Math.round(Math.max(0, 100 - officialInt7dPct)) : null,
     baseAsOfMs: base7dAsOfMs,
     baseIsOfficial: base7dIsOfficial,
     baseSourceLabel: quotaSourceLabel,
@@ -7145,6 +8138,20 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     profileKey: activeProfileKey
   });
 
+  const activeOfficialPoints = [];
+  if (Number.isFinite(sevenDayResetsAtMs) && !activePlanIsAmbiguous) {
+    const ptsSource = gptExactEst?.exactPoints || rawCycleOfficialPoints;
+    for (const pt of ptsSource) {
+      if (!pt || !Number.isFinite(pt.resetsAtMs) || Math.abs(pt.resetsAtMs - sevenDayResetsAtMs) > 15 * 60_000) continue;
+      if (pt.planId && pt.planId !== plan.id) continue;
+      activeOfficialPoints.push(pt);
+    }
+    if (gptResolved.isOfficialPctActive && typeof sevenDayUsedPct === 'number') {
+      const latestPointTs = Number.isFinite(base7dAsOfMs) ? Math.max(base7dAsOfMs, stats7d.turns > 0 ? (gptResolved.turns7d.at(-1)?.ts || base7dAsOfMs) : base7dAsOfMs) : nowMs;
+      activeOfficialPoints.push({ ts: latestPointTs, usedPct: sevenDayUsedPct, resetsAtMs: sevenDayResetsAtMs, planId: plan.id });
+    }
+  }
+
   const dailyBreakdown = buildWeeklyDailyBreakdown({
     sortedTurns: activePlanTurns,
     cycle7dStartMs,
@@ -7154,7 +8161,8 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     fiveHourBudgetUsd,
     nowMs,
     startGraceMs: gptResolved.startGraceMs,
-    resetInfo: gptResolved.resetInfo
+    resetInfo: gptResolved.resetInfo,
+    officialQuotaPoints: activeOfficialPoints
   });
 
   const gptOfficialPastCycles = historyRecordsToOfficialPastCycles(
@@ -7402,7 +8410,18 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
         thirtyDayTokens: usage.totalTokens
       };
       if (!p.isActive || planMap.size > 1) {
-        const week = buildGptProfileWeek(profile, profileTurns, gptHistoryInputs.quotaHistoryRecords || [], sessionSamples, nowMs);
+        const week = buildGptProfileWeek(
+          profile,
+          profileTurns,
+          gptHistoryInputs.quotaHistoryRecords || [],
+          sessionSamples,
+          nowMs,
+          gptHistoryInputs.rolloutWeeklyPoints || []
+        );
+        if (!p.isActive && profile.usageAttributed && typeof week?.usedPercentage === 'number' && week.usedPercentage > 0 && week.costUsd > 0) {
+          const ownInferred = inferBudgetFromOfficial(week.costUsd, week.usedPercentage);
+          if (ownInferred) profile.sevenDayBudgetUsd = Number(ownInferred.toFixed(2));
+        }
         profile.sevenDay = p.isActive
           ? { ...profile.sevenDay, dailyBreakdown: profile.usageAttributed ? dailyBreakdown : null, weeklyHistory: week?.weeklyHistory, resetInfo: gptResolved.resetInfo }
           : week;
@@ -7471,7 +8490,10 @@ function computeGptQuota(allTurns, settings, liveQuotaEntry, codexAuthInfo, late
     sevenDay: {
       ...stats7d,
       usedPercentage: Number(sevenDayUsedPct.toFixed(1)),
-      remainingPercentage: Number(Math.max(0, 100 - sevenDayUsedPct).toFixed(1)),
+      usedPercentageExact: gptExactEst ? gptExactEst.exactPct : Number(sevenDayUsedPct.toFixed(2)),
+      officialUsedPct: officialInt7dPct,
+      remainingPercentage: Number(Math.max(0, 100 - Number(sevenDayUsedPct.toFixed(1))).toFixed(1)),
+      empiricalUsdPer1Pct: gptExactEst?.usdPer1Pct ?? null,
       cycleStartAt: new Date(cycle7dStartMs).toISOString(),
       resetsAt: sevenDayResetsAtMs ? new Date(sevenDayResetsAtMs).toISOString() : null,
       resetSource: gptResolved.isOfficialPctActive ? 'official_live' : normLive?.sevenDay?.resetsAt ? 'official_cached' : 'estimated',
@@ -8389,7 +9411,7 @@ function buildTurnsByPoolMap(allClaudeTurns, allAgyTurns, allGptTurns) {
     out.sort((a, b) => a.ts - b.ts);
     return out;
   };
-  const agySub = allAgyTurns.filter(t => !t.isExternalApi);
+  const agySub = allAgyTurns.filter(t => !t.isExternalApi && !t.isGeminiExtraSub);
   return {
     claude: toSorted(allClaudeTurns),
     gpt: toSorted(allGptTurns),
@@ -8401,8 +9423,19 @@ function buildTurnsByPoolMap(allClaudeTurns, allAgyTurns, allGptTurns) {
 function extractGptRolloutRateLimits(gptSessions, activePlanId = null) {
   const planBuckets = new Map();
   const gptSecondarySnapshots = [];
+  const gptWeeklyQuotaPoints = [];
 
   for (const s of gptSessions) {
+    if (Array.isArray(s.weeklyQuotaPoints) && s.weeklyQuotaPoints.length > 0) {
+      for (const pt of s.weeklyQuotaPoints) {
+        if (!pt || !Number.isFinite(pt.ts) || !Number.isFinite(pt.usedPct) || !Number.isFinite(pt.resetsAtMs)) continue;
+        gptWeeklyQuotaPoints.push({
+          ...pt,
+          planId: pt.planId || s.planId || null,
+          codexClient: s.codexClient || null
+        });
+      }
+    }
     const rl = s.latestRateLimits;
     if (!rl) continue;
     const rlPlanType = rl.planType || (rl.plan_type ? String(rl.plan_type).toLowerCase() : null) || s.planType || null;
@@ -8447,6 +9480,19 @@ function extractGptRolloutRateLimits(gptSessions, activePlanId = null) {
         hasFiveHourWindow: rl.hasFiveHourWindow
       };
       gptSecondarySnapshots.push(entry);
+      if (!Array.isArray(s.weeklyQuotaPoints) || s.weeklyQuotaPoints.length === 0) {
+        const ptTs = Date.parse(sTs);
+        const ptReset = parseResetTimestampMs(classified.sevenDay.resets_at);
+        if (Number.isFinite(ptTs) && Number.isFinite(ptReset)) {
+          gptWeeklyQuotaPoints.push({
+            ts: ptTs,
+            usedPct: Number(classified.sevenDay.used_percent),
+            resetsAtMs: ptReset,
+            planId: rlPlanId,
+            codexClient: s.codexClient || null
+          });
+        }
+      }
       if (!bucket.latestSevenDay || sTs > (bucket.latestSevenDay._ts || '')) {
         bucket.latestSevenDay = entry;
       }
@@ -8481,7 +9527,7 @@ function extractGptRolloutRateLimits(gptSessions, activePlanId = null) {
         }
       : null;
 
-  return { latestGptRateLimits, gptSecondarySnapshots, rolloutPlanProfiles };
+  return { latestGptRateLimits, gptSecondarySnapshots, gptWeeklyQuotaPoints, rolloutPlanProfiles };
 }
 
 function refreshSessionsTurnCosts(sessions) {
@@ -8551,33 +9597,37 @@ export async function syncOfficialQuotasNow({ pool = 'all' } = {}) {
 export async function warmUpCollector() {
   try {
     ensureDiskCacheLoaded();
-    await getDashboardSnapshot({ days: 30, force: false });
+    await getDashboardSnapshot({ days: 30, view: 'overview' });
   } catch {}
 }
 
 function raceWithBudget(promise, budgetMs) {
   if (!budgetMs || budgetMs <= 0) return promise;
+  let timer;
   return Promise.race([
     promise.catch(() => null),
-    new Promise(resolve => setTimeout(() => resolve(null), budgetMs))
-  ]);
+    new Promise(resolve => { timer = setTimeout(() => resolve(null), budgetMs); })
+  ]).finally(() => clearTimeout(timer));
 }
 
 export function normalizeDashboardDays(value) {
   if (value === 'all' || value === 'today') return value;
   const days = Number(value);
-  return Number.isFinite(days) && days > 0 ? days : 30;
+  return Number.isSafeInteger(days) && days > 0 && days <= 100000 ? days : 30;
 }
 
-export async function getDashboardSnapshot({ days = 30, tz = null, force = false } = {}) {
+export async function getDashboardSnapshot({ days = 30, tz = null, force = false, fast = false, view = 'full' } = {}) {
+  if (view !== 'overview' && view !== 'monitor') view = 'full';
+  if (view === 'monitor') days = 'today';
   days = normalizeDashboardDays(days);
+  const useFast = Boolean(fast && !force);
   const settings = loadUserSettings();
   const normTz = normalizeTimezoneId(tz || settings.timezone || 'Asia/Shanghai');
-  const inflightKey = `${days}|${normTz}|${force ? '1' : '0'}`;
+  const inflightKey = `${view}|${JSON.stringify(settings)}|${days}|${normTz}|${force ? '1' : '0'}|${useFast ? 'f' : 's'}`;
   if (inFlightSnapshots.has(inflightKey)) {
     return inFlightSnapshots.get(inflightKey);
   }
-  const job = computeDashboardSnapshotInternal({ days, tz: normTz, force, settings });
+  const job = computeDashboardSnapshotInternal({ days, tz: normTz, force, fast: useFast, settings, view });
   inFlightSnapshots.set(inflightKey, job);
   try {
     return await job;
@@ -8586,28 +9636,81 @@ export async function getDashboardSnapshot({ days = 30, tz = null, force = false
   }
 }
 
-async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai', force = false, settings }) {
+function monitorQuota(pool) {
+  const { planName, shortPlanName, fiveHourBudgetUsd, sevenDayBudgetUsd, fiveHour,
+    sevenDay, thirtyDay, thirdParty, isOfficialLiveQuota, syncDiagnostic } = pool;
+  const { weeklyHistory, dailyBreakdown, ...week } = sevenDay;
+  // The widget displays the active plan, so its ROI must not include other accounts.
+  const active = pool.detectedPlans?.length > 1 && pool.detectedPlans.find(plan => plan.isActive);
+  const activeUsage = active && active.usageAttributed && pool.monthlyPriceUsd > 0 ? {
+    costUsd: active.thirtyDayCostUsd,
+    turns: active.thirtyDayTurns,
+    totalTokens: active.thirtyDayTokens,
+    roiMultiplier: Number((active.thirtyDayCostUsd / pool.monthlyPriceUsd).toFixed(2)),
+    roiPercentage: Math.round(100 * active.thirtyDayCostUsd / pool.monthlyPriceUsd)
+  } : null;
+  return {
+    planName, shortPlanName, fiveHourBudgetUsd, sevenDayBudgetUsd, fiveHour, sevenDay: week,
+    thirtyDay: active ? activeUsage : thirtyDay, isOfficialLiveQuota, syncDiagnostic,
+    ...(thirdParty && { thirdParty: monitorQuota(thirdParty) })
+  };
+}
+
+function computeQuotaCacheExpiryMs(quotaStatus, nowMs, ttlMs = 15_000) {
+  let expiry = nowMs + ttlMs;
+  const resetCandidates = [
+    quotaStatus?.claude?.fiveHour?.resetsAt,
+    quotaStatus?.claude?.sevenDay?.resetsAt,
+    quotaStatus?.antigravity?.fiveHour?.resetsAt,
+    quotaStatus?.antigravity?.sevenDay?.resetsAt,
+    quotaStatus?.antigravity?.thirdParty?.fiveHour?.resetsAt,
+    quotaStatus?.antigravity?.thirdParty?.sevenDay?.resetsAt,
+    quotaStatus?.gpt?.fiveHour?.resetsAt,
+    quotaStatus?.gpt?.sevenDay?.resetsAt
+  ];
+  for (const iso of resetCandidates) {
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (!Number.isNaN(ms) && ms > nowMs && ms < expiry) expiry = ms;
+  }
+  return expiry;
+}
+
+function cacheSnapshot(key, dataSig, snapshot, nowMs = Date.now(), expiresAt = nowMs + 15_000) {
+  const cache = memoizedHeavyAgg.lastSnapshots;
+  cache.delete(key);
+  cache.set(key, { createdAt: nowMs, expiresAt, dataSig, snapshot });
+  if (cache.size > 16) cache.delete(cache.keys().next().value);
+  return snapshot;
+}
+
+async function computeDashboardSnapshotInternal({ days, tz, force, fast = false, settings, view }) {
   const startPerf = performance.now();
-  await refreshPricingModule();
-  refreshPricingOverrides();
+  const scanMaxAgeMs = fast && !force ? 60_000 : 6000;
+  if (!fast || force) {
+    await refreshPricingModule();
+    refreshPricingOverrides();
+  }
 
   // Fetch live official quotas (Antigravity LS RPC + Claude OAuth + Codex WHAM):
   // - When `force` is true: await full fresh responses (with Antigravity forceRefresh=true)
+  // - When `fast` is true (interactive date-range switch): reuse warm in-memory scan & quota state without blocking on remote RPCs
   // - On normal loads: run in parallel with session scans using a tight budget so remote network latency never stalls UI!
   const cachedLiveOnDisk = loadLiveQuota();
-  const agyQuotaPromise = fetchAntigravityOfficialQuota({ force });
-  const claudeQuotaPromise = fetchClaudeOfficialOAuthQuota({ force });
-  const codexQuotaPromise = fetchCodexOfficialQuota({ force });
+  const agyQuotaPromise = fast && !force ? null : fetchAntigravityOfficialQuota({ force });
+  const claudeQuotaPromise = fast && !force ? null : fetchClaudeOfficialOAuthQuota({ force });
+  const codexQuotaPromise = fast && !force ? null : fetchCodexOfficialQuota({ force });
 
-  const agySessionsPromise = scanAllAntigravitySessionsAsync({ force });
-  const claudeSessions = scanAllClaudeSessions({ force });
-  const gptSessions = scanAllGptSessions({ force });
-  const agySessions = await agySessionsPromise;
-  flushDiskCache();
+  const agySessionsPromise = scanAllAntigravitySessionsAsync({ force, maxAgeMs: scanMaxAgeMs });
+  const ompSessions = scanAllOmpSessions({ force, maxAgeMs: scanMaxAgeMs });
+  const claudeSessions = [...scanAllClaudeSessions({ force, maxAgeMs: scanMaxAgeMs }), ...ompSessions.claude];
+  const gptSessions = [...scanAllGptSessions({ force, maxAgeMs: scanMaxAgeMs }), ...ompSessions.gpt];
+  const agySessions = [...(await agySessionsPromise), ...ompSessions.antigravity];
+  if (!fast || force) flushDiskCache();
 
   if (force) {
     await Promise.all([agyQuotaPromise, claudeQuotaPromise, codexQuotaPromise]);
-  } else {
+  } else if (!fast) {
     // Give local Antigravity RPC up to 600ms (usually 50-300ms) and remote APIs up to 350ms if cached on disk (otherwise 800ms);
     // any slower remote call still finishes in background and persists to live_quota.json.
     const agyBudget = cachedLiveOnDisk.antigravity ? 550 : 1200;
@@ -8622,13 +9725,26 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
 
   // The remaining aggregation is synchronous and uses this request's timezone.
   activeTimezoneId = tz;
-  refreshPricingOverrides();
-  const liveQuota = loadLiveQuota();
-  let quotaHistory = archiveLiveQuotaSnapshot(liveQuota);
+  if (!fast || force) refreshPricingOverrides();
+  const liveQuota = fast && !force ? cachedLiveOnDisk : loadLiveQuota();
+  let quotaHistory = fast && !force ? loadQuotaHistory() : archiveLiveQuotaSnapshot(liveQuota);
   const claudeOfficialHistory = loadClaudeOfficialPlanUsage();
   const codexAuthInfo = loadCodexAuthInfo();
 
-  const allSessions = [...claudeSessions, ...agySessions, ...gptSessions];
+  const nowMs = Date.now();
+  // Do not let a malformed or future event enter only some of the aggregates.
+  // Never truncate the parsed cache, a future event can become valid on a later scan.
+  let hasFutureTurns = false;
+  const allSessions = [...claudeSessions, ...agySessions, ...gptSessions].map(session => {
+    if (session._maxTs !== undefined && !session._hasNanTs && session._maxTs <= nowMs) {
+      return session;
+    }
+    const valid = t => (t._ts ?? Date.parse(t.timestamp)) <= nowMs;
+    if (session.turns.every(valid)) return session;
+    hasFutureTurns = true;
+    const turns = session.turns.filter(valid);
+    return { ...session, turns, lastTimestamp: turns.at(-1)?.timestamp || '' };
+  });
 
   const activeGptPlanHint =
     (settings.gptPlanManual && settings.gptPlan && settings.gptPlan !== 'auto' ? settings.gptPlan : null) ||
@@ -8639,70 +9755,86 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
     ? Date.parse(codexAuthInfo.subscriptionStart)
     : NaN;
 
-  // Dynamically refresh turn pricing & model labels when pricingVersion or effective GPT plan changed
-  const seenModelNames = new Set();
-  for (const session of allSessions) {
-    if (!Array.isArray(session.turns)) continue;
-    for (const t of session.turns) {
-      if (t._ts === undefined) {
-        t._ts = Date.parse(t.timestamp);
-      }
-      let effectivePlanId = t.planId || null;
-      if (t.platform === 'gpt' && !effectivePlanId && !t.planType && activeGptPlanHint) {
-        if (
-          settings.gptPlanManual ||
-          Number.isNaN(activeGptSubStartMs) ||
-          Number.isNaN(t._ts) ||
-          t._ts >= activeGptSubStartMs
-        ) {
-          effectivePlanId = activeGptPlanHint;
-        }
-      }
-      const needsReprice =
-        t._pricedVer !== ENGINE_VERSION ||
-        typeof t.totalCostUsd !== 'number' ||
-        (t._pricedOverrideSig ?? null) !== activeOverrideSig ||
-        (t.platform === 'gpt' && t._pricedPlanId !== effectivePlanId);
-      if (needsReprice) {
-        const pricingInput =
-          effectivePlanId && !t.planId ? { ...t, planId: effectivePlanId } : t;
-        const cost = calculateTurnCost(pricingInput);
-        Object.assign(t, cost);
-        t._pricedVer = ENGINE_VERSION;
-        if (t.platform === 'gpt') t._pricedPlanId = effectivePlanId;
-      }
-      if (t.model) seenModelNames.add(t.model);
-    }
-  }
-  // Record models that are not in the static pricing table so they show up in `cli models`
-  try {
-    if (typeof activePricing.isKnownModel === 'function') {
-      noteSeenModels(seenModelNames, activePricing.isKnownModel);
-    }
-  } catch {}
-
-  const allClaudeTurns = claudeSessions.flatMap(s => s.turns);
-  const allAgyTurns = agySessions.flatMap(s => s.turns);
-  const allGptTurns = gptSessions.flatMap(s => s.turns);
-
+  let claudeTurnCount = 0;
+  let agyTurnCount = 0;
+  let gptTurnCount = 0;
   let maxLastTs = '';
   for (let i = 0; i < allSessions.length; i++) {
-    const lt = allSessions[i].lastTimestamp || '';
+    const session = allSessions[i];
+    const len = Array.isArray(session.turns) ? session.turns.length : 0;
+    if (session.platform === 'claude') claudeTurnCount += len;
+    else if (session.platform === 'gpt') gptTurnCount += len;
+    else agyTurnCount += len;
+    const lt = session.lastTimestamp || '';
     if (lt > maxLastTs) maxLastTs = lt;
   }
-  const nowMs = Date.now();
+
   const todayDateStr = toLocalDateStr(nowMs);
-  const sessionsSig = `${ENGINE_VERSION}|${parsedDataRevision}|${activeOverrideSig || ''}|${activeGptPlanHint || ''}|${activeGptSubStartMs}|${allSessions.length}|${allClaudeTurns.length}|${allAgyTurns.length}|${allGptTurns.length}|${maxLastTs}`;
+  const sessionsSig = `${ENGINE_VERSION}|${parsedDataRevision}|${activeOverrideSig || ''}|${activeGptPlanHint || ''}|${activeGptSubStartMs}|${Boolean(settings.gptPlanManual)}|${allSessions.length}|${claudeTurnCount}|${agyTurnCount}|${gptTurnCount}|${maxLastTs}`;
+
+  // Dynamically refresh turn pricing & model labels only when sessions/pricing inputs changed (or force)
+  if (force || hasFutureTurns || memoizedHeavyAgg.repriceSig !== sessionsSig) {
+    const seenModelNames = new Set();
+    for (const session of allSessions) {
+      if (!Array.isArray(session.turns)) continue;
+      let sMaxTs = -Infinity;
+      let sHasNanTs = false;
+      for (const t of session.turns) {
+        if (t._ts === undefined) {
+          t._ts = Date.parse(t.timestamp);
+        }
+        if (Number.isNaN(t._ts)) sHasNanTs = true;
+        else if (t._ts > sMaxTs) sMaxTs = t._ts;
+        let effectivePlanId = t.planId || null;
+        if (t.platform === 'gpt' && !effectivePlanId && !t.planType && activeGptPlanHint) {
+          if (
+            settings.gptPlanManual ||
+            Number.isNaN(activeGptSubStartMs) ||
+            Number.isNaN(t._ts) ||
+            t._ts >= activeGptSubStartMs
+          ) {
+            effectivePlanId = activeGptPlanHint;
+          }
+        }
+        const needsReprice =
+          t._pricedVer !== ENGINE_VERSION ||
+          typeof t.totalCostUsd !== 'number' ||
+          (t._pricedOverrideSig ?? null) !== activeOverrideSig ||
+          (t.platform === 'gpt' && t._pricedPlanId !== effectivePlanId);
+        if (needsReprice) {
+          const pricingInput =
+            effectivePlanId && !t.planId ? { ...t, planId: effectivePlanId } : t;
+          const cost = calculateTurnCost(pricingInput);
+          Object.assign(t, cost);
+          t._pricedVer = ENGINE_VERSION;
+          if (t.platform === 'gpt') t._pricedPlanId = effectivePlanId;
+        }
+        if (t.model) seenModelNames.add(t.model);
+      }
+      session._maxTs = sMaxTs;
+      session._hasNanTs = sHasNanTs;
+    }
+    // Record models that are not in the static pricing table so they show up in `cli models`
+    try {
+      if (typeof activePricing.isKnownModel === 'function') {
+        noteSeenModels(seenModelNames, activePricing.isKnownModel);
+      }
+    } catch {}
+    if (!hasFutureTurns) memoizedHeavyAgg.repriceSig = sessionsSig;
+  }
+
   const liveSig = `${liveQuota.antigravity?.updatedAt || ''}|${liveQuota.claude?.updatedAt || ''}|${liveQuota.gpt?.updatedAt || ''}|${liveQuota.gpt?.profileKey || ''}`;
-  const settingsSig = `${settings.claudePlan}|${settings.antigravityPlan}|${settings.gptPlan}|${settings.gptPlanManual ? 1 : 0}|${settings.customClaude5hUsd}|${settings.customAgy5hUsd}|${settings.customGpt5hUsd}`;
+  const settingsSig = JSON.stringify(settings);
   const fullDataSig = `${sessionsSig}|${liveSig}|${settingsSig}|${todayDateStr}`;
-  const snapCacheKey = `${days}|${activeTimezoneId}`;
+  const snapCacheKey = `${view}|${days}|${activeTimezoneId}`;
   const cachedSnap = memoizedHeavyAgg.lastSnapshots.get(snapCacheKey);
+  const snapReuseUntil = cachedSnap ? (fast ? cachedSnap.createdAt + 60_000 : cachedSnap.expiresAt) : 0;
   if (
     !force &&
     cachedSnap &&
     cachedSnap.dataSig === fullDataSig &&
-    Date.now() - cachedSnap.createdAt < 6000
+    nowMs >= cachedSnap.createdAt &&
+    nowMs < snapReuseUntil
   ) {
     return {
       ...cachedSnap.snapshot,
@@ -8712,58 +9844,94 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
     };
   }
 
-  const turnsByPool = buildTurnsByPoolMap(allClaudeTurns, allAgyTurns, allGptTurns);
-  const reconciled = reconcileExpiredQuotaResets(nowMs, turnsByPool, settings, liveQuota);
-  const quotaResets = reconciled.quotaResets;
-  quotaHistory = reconciled.quotaHistory;
+  // Quota calculations are independent of `days` filter: reuse across date-range switches
+  const quotaSig = `${fullDataSig}|${activeTimezoneId}`;
+  let quotaStatus;
+  let quotaResetsState;
+  let quotaExpiresAt;
+  const quotaReuseUntil = fast
+    ? Math.max(memoizedHeavyAgg.quotaBase.expiresAt, memoizedHeavyAgg.quotaBase.createdAt + 60_000)
+    : memoizedHeavyAgg.quotaBase.expiresAt;
+  if (
+    !force &&
+    memoizedHeavyAgg.quotaBase.sig === quotaSig &&
+    memoizedHeavyAgg.quotaBase.quotaStatus &&
+    nowMs >= memoizedHeavyAgg.quotaBase.createdAt &&
+    nowMs < quotaReuseUntil
+  ) {
+    quotaStatus = memoizedHeavyAgg.quotaBase.quotaStatus;
+    quotaResetsState = memoizedHeavyAgg.quotaBase.quotaResetsState;
+    quotaExpiresAt = memoizedHeavyAgg.quotaBase.expiresAt;
+  } else {
+    const allClaudeTurns = [];
+    const allAgyTurns = [];
+    const allGptTurns = [];
+    const byPlatform = { claude: allClaudeTurns, gpt: allGptTurns, antigravity: allAgyTurns };
+    for (const session of allSessions) {
+      const target = byPlatform[session.platform];
+      for (const turn of session.turns) target.push(turn);
+    }
 
-  const { latestGptRateLimits, gptSecondarySnapshots, rolloutPlanProfiles } = extractGptRolloutRateLimits(
-    gptSessions,
-    activeGptPlanHint
-  );
+    const turnsByPool = buildTurnsByPoolMap(allClaudeTurns, allAgyTurns, allGptTurns);
+    const reconciled = reconcileExpiredQuotaResets(nowMs, turnsByPool, settings, liveQuota);
+    const quotaResets = reconciled.quotaResets;
+    quotaHistory = reconciled.quotaHistory;
 
-  // Quota calculations with exact cycle alignment, quota resets & official quota calibration
-  const quotaStatus = {
-    claude: computeClaudeQuota(
-      allClaudeTurns,
-      settings,
-      liveQuota.claude,
-      claudeOfficialHistory,
-      quotaHistory.claude,
-      quotaResets.pools.claude
-    ),
-    antigravity: computeAntigravityQuota(
-      allAgyTurns,
-      settings,
-      liveQuota.antigravity,
-      quotaHistory,
-      quotaResets.pools
-    ),
-    gpt: computeGptQuota(
-      allGptTurns,
-      settings,
-      liveQuota.gpt,
-      codexAuthInfo,
-      latestGptRateLimits,
-      {
-        rolloutSecondaries: gptSecondarySnapshots,
-        rolloutPlanProfiles,
-        gptProfiles: liveQuota.gptProfiles || {},
-        quotaHistoryRecords: quotaHistory.gpt,
-        quotaResetRecord: quotaResets.pools.gpt
-      }
-    )
-  };
+    const { latestGptRateLimits, gptSecondarySnapshots, gptWeeklyQuotaPoints, rolloutPlanProfiles } = extractGptRolloutRateLimits(
+      gptSessions,
+      activeGptPlanHint
+    );
+
+    // Quota calculations with exact cycle alignment, quota resets & official quota calibration
+    quotaStatus = {
+      claude: computeClaudeQuota(
+        allClaudeTurns,
+        settings,
+        liveQuota.claude,
+        claudeOfficialHistory,
+        quotaHistory.claude,
+        quotaResets.pools.claude
+      ),
+      antigravity: computeAntigravityQuota(
+        allAgyTurns,
+        settings,
+        liveQuota.antigravity,
+        quotaHistory,
+        quotaResets.pools
+      ),
+      gpt: computeGptQuota(
+        allGptTurns,
+        settings,
+        liveQuota.gpt,
+        codexAuthInfo,
+        latestGptRateLimits,
+        {
+          rolloutSecondaries: gptSecondarySnapshots,
+          rolloutWeeklyPoints: gptWeeklyQuotaPoints,
+          rolloutPlanProfiles,
+          gptProfiles: liveQuota.gptProfiles || {},
+          quotaHistoryRecords: quotaHistory.gpt,
+          quotaResetRecord: quotaResets.pools.gpt
+        }
+      )
+    };
+    quotaResetsState = getQuotaResetsState();
+    quotaExpiresAt = computeQuotaCacheExpiryMs(quotaStatus, nowMs, 15_000);
+    memoizedHeavyAgg.quotaBase = {
+      sig: quotaSig,
+      createdAt: nowMs,
+      expiresAt: quotaExpiresAt,
+      quotaStatus,
+      quotaResetsState
+    };
+  }
 
   // Date range filter for dashboard charts & tables (using activeTimezoneId)
   const todayStartMs = getTzDayStartMs(nowMs);
 
-  const cutoffMs =
-    days === 'all' || !days
-      ? 0
-      : days === 'today' || Number(days) === 1
-      ? todayStartMs
-      : nowMs - Number(days) * 24 * 3600 * 1000;
+  // Anchor at local noon so that DST changes cannot shift the first calendar date.
+  const cutoffMs = days === 'all' ? 0 : days === 'today' ? todayStartMs
+    : getTzDayStartMs(todayStartMs + DAY_MS / 2 - (days - 1) * DAY_MS);
 
   const totals = {
     claude: { turns: 0, sessions: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0 },
@@ -8778,120 +9946,167 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
     combined: createTpsTracker()
   };
 
-  // Dedicated Today's real-time statistics (00:00 UTC+8 -> now)
-  const todayTotals = {
-    date: todayDateStr,
-    claude: { turns: 0, sessions: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0 },
-    antigravity: { turns: 0, sessions: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0, geminiTurns: 0, geminiCostUsd: 0, thirdPartyTurns: 0, thirdPartyCostUsd: 0, externalApiTurns: 0, externalApiCostUsd: 0 },
-    gpt: { turns: 0, sessions: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0 },
-    combined: { turns: 0, sessions: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0 }
-  };
-  const todayTpsTrackers = {
-    claude: createTpsTracker(),
-    antigravity: createTpsTracker(),
-    gpt: createTpsTracker(),
-    combined: createTpsTracker()
-  };
-  const todayModelMap = new Map();
+  // Dedicated Today's real-time statistics (independent of `days` filter; reuse across date switches)
+  const todaySig = `${sessionsSig}|${activeTimezoneId}|${todayDateStr}`;
+  const needTodayModels = view !== 'monitor';
+  let todayTotals;
+  const cachedToday = memoizedHeavyAgg.todayBase;
+  if (
+    !force &&
+    cachedToday.sig === todaySig &&
+    (needTodayModels ? cachedToday.todayTotalsWithModels : (cachedToday.todayTotals || cachedToday.todayTotalsWithModels))
+  ) {
+    if (needTodayModels) {
+      todayTotals = cachedToday.todayTotalsWithModels;
+    } else if (cachedToday.todayTotals) {
+      todayTotals = cachedToday.todayTotals;
+    } else {
+      const { models: _dropModels, ...withoutModels } = cachedToday.todayTotalsWithModels;
+      todayTotals = withoutModels;
+      cachedToday.todayTotals = todayTotals;
+    }
+  } else {
+    todayTotals = {
+      date: todayDateStr,
+      claude: { turns: 0, sessions: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0 },
+      antigravity: { turns: 0, sessions: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0, geminiTurns: 0, geminiCostUsd: 0, thirdPartyTurns: 0, thirdPartyCostUsd: 0, externalApiTurns: 0, externalApiCostUsd: 0, geminiExtraSubTurns: 0, geminiExtraSubCostUsd: 0 },
+      gpt: { turns: 0, sessions: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0 },
+      combined: { turns: 0, sessions: 0, inputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0 }
+    };
+    const todayTpsTrackers = {
+      claude: createTpsTracker(),
+      antigravity: createTpsTracker(),
+      gpt: createTpsTracker(),
+      combined: createTpsTracker()
+    };
+    const todayModelMap = new Map();
 
-  for (const session of allSessions) {
-    const todayTurns = session.turns.filter(t => {
-      const ts = t._ts !== undefined ? t._ts : Date.parse(t.timestamp);
-      return !Number.isNaN(ts) && ts >= todayStartMs;
-    });
-    if (todayTurns.length > 0) {
-      todayTotals[session.platform].sessions += 1;
-      todayTotals.combined.sessions += 1;
-      for (const t of todayTurns) {
-        const tokSum = t.inputTokens + t.cacheCreationTokens + t.cacheReadTokens + t.outputTokens;
-        const pT = todayTotals[t.platform];
-        pT.turns += 1;
-        pT.inputTokens += t.inputTokens;
-        pT.cacheWriteTokens += t.cacheCreationTokens;
-        pT.cacheReadTokens += t.cacheReadTokens;
-        pT.outputTokens += t.outputTokens;
-        pT.totalTokens += tokSum;
-        pT.costUsd += t.totalCostUsd;
-        pT.cacheSavingsUsd += t.cacheSavingsUsd;
-        addTurnToTpsTracker(todayTpsTrackers[t.platform], t);
+    for (const session of allSessions) {
+      if (session._maxTs !== undefined && !session._hasNanTs && session._maxTs < todayStartMs) continue;
+      const todayTurns = session.turns.filter(t => {
+        const ts = t._ts !== undefined ? t._ts : Date.parse(t.timestamp);
+        return !Number.isNaN(ts) && ts >= todayStartMs;
+      });
+      if (todayTurns.length > 0) {
+        todayTotals[session.platform].sessions += 1;
+        todayTotals.combined.sessions += 1;
+        for (const t of todayTurns) {
+          const tokSum = t.inputTokens + t.cacheCreationTokens + t.cacheReadTokens + t.outputTokens;
+          const pT = todayTotals[t.platform];
+          pT.turns += 1;
+          pT.inputTokens += t.inputTokens;
+          pT.cacheWriteTokens += t.cacheCreationTokens;
+          pT.cacheReadTokens += t.cacheReadTokens;
+          pT.outputTokens += t.outputTokens;
+          pT.totalTokens += tokSum;
+          pT.costUsd += t.totalCostUsd;
+          pT.cacheSavingsUsd += t.cacheSavingsUsd;
+          addTurnToTpsTracker(todayTpsTrackers[t.platform], t);
 
-        if (t.platform === 'antigravity') {
-          if (t.isExternalApi) {
-            pT.externalApiTurns += 1;
-            pT.externalApiCostUsd += t.totalCostUsd;
-          } else if (isThirdPartyAgyModel(t.model)) {
-            pT.thirdPartyTurns += 1;
-            pT.thirdPartyCostUsd += t.totalCostUsd;
-          } else {
-            pT.geminiTurns += 1;
-            pT.geminiCostUsd += t.totalCostUsd;
+          if (t.platform === 'antigravity') {
+            if (t.isExternalApi) {
+              pT.externalApiTurns += 1;
+              pT.externalApiCostUsd += t.totalCostUsd;
+            } else if (t.isGeminiExtraSub) {
+              pT.geminiExtraSubTurns += 1;
+              pT.geminiExtraSubCostUsd += t.totalCostUsd;
+            } else if (isThirdPartyAgyModel(t.model)) {
+              pT.thirdPartyTurns += 1;
+              pT.thirdPartyCostUsd += t.totalCostUsd;
+            } else {
+              pT.geminiTurns += 1;
+              pT.geminiCostUsd += t.totalCostUsd;
+            }
           }
-        }
 
-        todayTotals.combined.turns += 1;
-        todayTotals.combined.inputTokens += t.inputTokens;
-        todayTotals.combined.cacheWriteTokens += t.cacheCreationTokens;
-        todayTotals.combined.cacheReadTokens += t.cacheReadTokens;
-        todayTotals.combined.outputTokens += t.outputTokens;
-        todayTotals.combined.totalTokens += tokSum;
-        todayTotals.combined.costUsd += t.totalCostUsd;
-        todayTotals.combined.cacheSavingsUsd += t.cacheSavingsUsd;
-        addTurnToTpsTracker(todayTpsTrackers.combined, t);
+          todayTotals.combined.turns += 1;
+          todayTotals.combined.inputTokens += t.inputTokens;
+          todayTotals.combined.cacheWriteTokens += t.cacheCreationTokens;
+          todayTotals.combined.cacheReadTokens += t.cacheReadTokens;
+          todayTotals.combined.outputTokens += t.outputTokens;
+          todayTotals.combined.totalTokens += tokSum;
+          todayTotals.combined.costUsd += t.totalCostUsd;
+          todayTotals.combined.cacheSavingsUsd += t.cacheSavingsUsd;
+          addTurnToTpsTracker(todayTpsTrackers.combined, t);
 
-        const mKey = `${t.platform}:${t.isExternalApi ? 'api:' : ''}${t.modelLabel}`;
-        if (!todayModelMap.has(mKey)) {
-          todayModelMap.set(mKey, {
-            key: mKey,
-            platform: t.platform,
-            model: t.modelLabel,
-            isExternalApi: Boolean(t.isExternalApi),
-            billingSource: t.billingSource || (t.isExternalApi ? 'vertex-ai' : 'subscription'),
-            turns: 0,
-            orchPlannerTurns: 0,
-            orchExecutorTurns: 0,
-            inputTokens: 0,
-            cacheWriteTokens: 0,
-            cacheReadTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0,
-            costUsd: 0,
-            cacheSavingsUsd: 0,
-            tpsTracker: createTpsTracker(true)
-          });
+          if (!needTodayModels) continue;
+          const mKey = `${t.platform}:${t.isExternalApi ? 'api:' : t.isGeminiExtraSub ? 'extra:' : ''}${t.modelLabel}`;
+          if (!todayModelMap.has(mKey)) {
+            todayModelMap.set(mKey, {
+              key: mKey,
+              platform: t.platform,
+              model: t.modelLabel,
+              isExternalApi: Boolean(t.isExternalApi),
+              isGeminiExtraSub: Boolean(t.isGeminiExtraSub),
+              billingSource: t.billingSource || (t.isExternalApi ? 'vertex-ai' : t.isGeminiExtraSub ? 'gemini-extra-sub' : 'subscription'),
+              turns: 0,
+              orchPlannerTurns: 0,
+              orchExecutorTurns: 0,
+              inputTokens: 0,
+              cacheWriteTokens: 0,
+              cacheReadTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              costUsd: 0,
+              cacheSavingsUsd: 0,
+              tpsTracker: createTpsTracker(true)
+            });
+          }
+          const mE = todayModelMap.get(mKey);
+          mE.turns += 1;
+          if (t.orchestratorRole === 'planner') mE.orchPlannerTurns += 1;
+          else if (t.orchestratorRole === 'executor') mE.orchExecutorTurns += 1;
+          mE.inputTokens += t.inputTokens;
+          mE.cacheWriteTokens += t.cacheCreationTokens;
+          mE.cacheReadTokens += t.cacheReadTokens;
+          mE.outputTokens += t.outputTokens;
+          mE.totalTokens += tokSum;
+          mE.costUsd += t.totalCostUsd;
+          mE.cacheSavingsUsd += t.cacheSavingsUsd;
+          addTurnToTpsTracker(mE.tpsTracker, t);
         }
-        const mE = todayModelMap.get(mKey);
-        mE.turns += 1;
-        if (t.orchestratorRole === 'planner') mE.orchPlannerTurns += 1;
-        else if (t.orchestratorRole === 'executor') mE.orchExecutorTurns += 1;
-        mE.inputTokens += t.inputTokens;
-        mE.cacheWriteTokens += t.cacheCreationTokens;
-        mE.cacheReadTokens += t.cacheReadTokens;
-        mE.outputTokens += t.outputTokens;
-        mE.totalTokens += tokSum;
-        mE.costUsd += t.totalCostUsd;
-        mE.cacheSavingsUsd += t.cacheSavingsUsd;
-        addTurnToTpsTracker(mE.tpsTracker, t);
       }
     }
-  }
-  Object.assign(todayTotals.claude, finalizeTpsTracker(todayTpsTrackers.claude));
-  Object.assign(todayTotals.antigravity, finalizeTpsTracker(todayTpsTrackers.antigravity));
-  Object.assign(todayTotals.gpt, finalizeTpsTracker(todayTpsTrackers.gpt));
-  Object.assign(todayTotals.combined, finalizeTpsTracker(todayTpsTrackers.combined));
-  todayTotals.models = Array.from(todayModelMap.values())
-    .map(({ tpsTracker, ...m }) => {
-      const pool = m.inputTokens + m.cacheWriteTokens + m.cacheReadTokens;
-      return {
-        ...m,
-        ...finalizeTpsTracker(tpsTracker, { includeTrend: true }),
-        cacheHitRate: pool > 0 ? Number(((m.cacheReadTokens / pool) * 100).toFixed(1)) : 0,
-        sharePct:
-          todayTotals.combined.costUsd > 0
-            ? Number(((m.costUsd / todayTotals.combined.costUsd) * 100).toFixed(1))
-            : 0
+    Object.assign(todayTotals.claude, finalizeTpsTracker(todayTpsTrackers.claude));
+    Object.assign(todayTotals.antigravity, finalizeTpsTracker(todayTpsTrackers.antigravity));
+    Object.assign(todayTotals.gpt, finalizeTpsTracker(todayTpsTrackers.gpt));
+    Object.assign(todayTotals.combined, finalizeTpsTracker(todayTpsTrackers.combined));
+    if (needTodayModels) {
+      todayTotals.models = Array.from(todayModelMap.values())
+        .map(({ tpsTracker, ...m }) => {
+          const pool = m.inputTokens + m.cacheWriteTokens + m.cacheReadTokens;
+          return {
+            ...m,
+            ...finalizeTpsTracker(tpsTracker, { includeTrend: true }),
+            cacheHitRate: pool > 0 ? Number(((m.cacheReadTokens / pool) * 100).toFixed(1)) : 0,
+            sharePct:
+              todayTotals.combined.costUsd > 0
+                ? Number(((m.costUsd / todayTotals.combined.costUsd) * 100).toFixed(1))
+                : 0
+          };
+        })
+        .sort((a, b) => b.costUsd - a.costUsd);
+      memoizedHeavyAgg.todayBase = {
+        sig: todaySig,
+        todayTotals: null,
+        todayTotalsWithModels: todayTotals
       };
-    })
-    .sort((a, b) => b.costUsd - a.costUsd);
+    } else {
+      memoizedHeavyAgg.todayBase = {
+        sig: todaySig,
+        todayTotals,
+        todayTotalsWithModels: null
+      };
+    }
+  }
+  if (view === 'monitor') {
+    return cacheSnapshot(snapCacheKey, fullDataSig, {
+      engineVersion: ENGINE_VERSION, generatedAt: new Date().toISOString(),
+      timezone: activeTimezoneId, settings, todayStats: todayTotals,
+      quotaStatus: Object.fromEntries(Object.entries(quotaStatus).map(([key, pool]) => [key, monitorQuota(pool)])),
+      scanDurationMs: Number((performance.now() - startPerf).toFixed(1))
+    }, nowMs, quotaExpiresAt);
+  }
 
   const dailyMap = new Map();
   const annualSig = `${sessionsSig}|${activeTimezoneId}|${todayDateStr}`;
@@ -8954,22 +10169,34 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
   const projectMap = new Map();
   const hourlyCounts = Array.from({ length: 24 }, (_, h) => ({ hour: h, claudeTurns: 0, agyTurns: 0, gptTurns: 0, tokens: 0 }));
   const filteredSessions = [];
+  const platformProjects = { claude: new Map(), antigravity: new Map(), gpt: new Map() };
 
   for (const session of allSessions) {
-    const turnsInWindow = session.turns.filter(t => {
-      const ts = t._ts !== undefined ? t._ts : Date.parse(t.timestamp);
-      return Number.isNaN(ts) || ts >= cutoffMs;
-    });
+    if (cutoffMs > 0 && session._maxTs !== undefined && !session._hasNanTs && session._maxTs < cutoffMs) {
+      continue;
+    }
+    const turnsInWindow = cutoffMs <= 0
+      ? session.turns
+      : session.turns.filter(t => {
+          const ts = t._ts !== undefined ? t._ts : Date.parse(t.timestamp);
+          return Number.isNaN(ts) || ts >= cutoffMs;
+        });
     if (turnsInWindow.length === 0) continue;
 
     let sInput = 0, sCacheWrite = 0, sCacheRead = 0, sOutput = 0, sCost = 0, sSavings = 0;
-    let sExternalTurns = 0, sSubTurns = 0;
+    let sExternalTurns = 0, sSubTurns = 0, sGeminiExtraSubTurns = 0;
     let sOrchPlannerTurns = 0, sOrchExecutorTurns = 0;
     const sessionModels = new Set();
     const sessionTpsTracker = createTpsTracker();
 
     for (const t of turnsInWindow) {
+      if (t.estimatedSplit) {
+        for (const bucket of [totals[t.platform], totals.combined]) {
+          bucket.estimatedSplitTurns = (bucket.estimatedSplitTurns || 0) + 1;
+        }
+      }
       if (t.isExternalApi) sExternalTurns += 1;
+      else if (t.isGeminiExtraSub) sGeminiExtraSubTurns += 1;
       else sSubTurns += 1;
       if (t.orchestratorRole === 'planner') sOrchPlannerTurns += 1;
       else if (t.orchestratorRole === 'executor') sOrchExecutorTurns += 1;
@@ -9005,10 +10232,10 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
       sessionModels.add(t.modelLabel || t.model);
       addTurnToTpsTracker(sessionTpsTracker, t);
 
-      // Daily aggregation in UTC+8 (东八区 date string YYYY-MM-DD)
+      // Daily aggregation in active timezone (single lookup for both YYYY-MM-DD and local hour)
       const ts = t._ts !== undefined ? t._ts : Date.parse(t.timestamp);
       if (!Number.isNaN(ts)) {
-        const dayKey = toLocalDateStr(ts);
+        const { dayKey, hour: hr } = getLocalDateAndHour(ts);
         if (!dailyMap.has(dayKey)) {
           dailyMap.set(dayKey, {
             date: dayKey,
@@ -9053,7 +10280,6 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
           addTurnToTpsTracker(dayEntry.agyTpsTracker, t);
         }
 
-        const hr = getTzHour(ts);
         if (t.platform === 'claude') hourlyCounts[hr].claudeTurns += 1;
         else if (t.platform === 'gpt') hourlyCounts[hr].gptTurns += 1;
         else hourlyCounts[hr].agyTurns += 1;
@@ -9061,7 +10287,7 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
       }
 
       // Model aggregation
-      const mKey = `${t.platform}:${t.isExternalApi ? 'api:' : ''}${t.modelLabel}`;
+      const mKey = `${t.platform}:${t.isExternalApi ? 'api:' : t.isGeminiExtraSub ? 'extra:' : ''}${t.modelLabel}`;
       if (!modelMap.has(mKey)) {
         modelMap.set(mKey, {
           key: mKey,
@@ -9069,7 +10295,8 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
           model: t.modelLabel,
           family: t.modelFamily,
           isExternalApi: Boolean(t.isExternalApi),
-          billingSource: t.billingSource || (t.isExternalApi ? 'vertex-ai' : 'subscription'),
+          isGeminiExtraSub: Boolean(t.isGeminiExtraSub),
+          billingSource: t.billingSource || (t.isExternalApi ? 'vertex-ai' : t.isGeminiExtraSub ? 'gemini-extra-sub' : 'subscription'),
           turns: 0,
           orchPlannerTurns: 0,
           orchExecutorTurns: 0,
@@ -9101,42 +10328,51 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
     totals.combined.sessions += 1;
 
     // Project aggregation
-    const projKey = session.projectLabel || '未指定工作区 (Global)';
-    if (!projectMap.has(projKey)) {
-      projectMap.set(projKey, {
-        projectLabel: projKey,
-        projectPath: session.projectPath || '',
-        platforms: new Set(),
-        sessionsCount: 0,
-        turns: 0,
-        inputTokens: 0,
-        cacheReadTokens: 0,
-        outputTokens: 0,
-        totalTokens: 0,
-        costUsd: 0,
-        cacheSavingsUsd: 0,
-        lastActive: session.lastTimestamp
-      });
-    }
-    const pEntry = projectMap.get(projKey);
-    pEntry.platforms.add(session.surface);
-    pEntry.sessionsCount += 1;
-    pEntry.turns += turnsInWindow.length;
-    pEntry.inputTokens += sInput + sCacheWrite;
-    pEntry.cacheReadTokens += sCacheRead;
-    pEntry.outputTokens += sOutput;
-    pEntry.totalTokens += sInput + sCacheWrite + sCacheRead + sOutput;
-    pEntry.costUsd += sCost;
-    pEntry.cacheSavingsUsd += sSavings;
-    if (session.lastTimestamp > pEntry.lastActive) {
-      pEntry.lastActive = session.lastTimestamp;
+    const projectLabel = session.projectLabel || '未指定工作区 (Global)';
+    const projKey = session.projectPath || projectLabel;
+    for (const projects of [projectMap, platformProjects[session.platform]]) {
+      if (!projects.has(projKey)) {
+        projects.set(projKey, {
+          projectLabel,
+          projectPath: session.projectPath || '',
+          platforms: new Set(),
+          platformKeys: new Set(),
+          sessionsCount: 0,
+          turns: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          costUsd: 0,
+          cacheSavingsUsd: 0,
+          lastActive: session.lastTimestamp
+        });
+      }
+      const pEntry = projects.get(projKey);
+      pEntry.platforms.add(session.surface);
+      pEntry.platformKeys.add(session.platform);
+      pEntry.sessionsCount += 1;
+      pEntry.turns += turnsInWindow.length;
+      pEntry.inputTokens += sInput + sCacheWrite;
+      pEntry.cacheReadTokens += sCacheRead;
+      pEntry.outputTokens += sOutput;
+      pEntry.totalTokens += sInput + sCacheWrite + sCacheRead + sOutput;
+      pEntry.costUsd += sCost;
+      pEntry.cacheSavingsUsd += sSavings;
+      if (session.lastTimestamp > pEntry.lastActive) {
+        pEntry.lastActive = session.lastTimestamp;
+      }
     }
 
     const totalInputPool = sInput + sCacheWrite + sCacheRead;
     const cacheHitRate = totalInputPool > 0 ? (sCacheRead / totalInputPool) * 100 : 0;
 
     const billingMode =
-      sExternalTurns > 0 ? (sSubTurns > 0 ? 'mixed' : 'external_api') : 'subscription';
+      sExternalTurns > 0
+        ? (sSubTurns > 0 || sGeminiExtraSubTurns > 0 ? 'mixed' : 'external_api')
+        : sGeminiExtraSubTurns > 0
+        ? 'gemini_extra_sub'
+        : 'subscription';
     const sOrchTurns = sOrchPlannerTurns + sOrchExecutorTurns;
     const sOrchInfo = session.isOrchestrator || sOrchTurns > 0 ? summarizeOrchestratorTurns(turnsInWindow) : null;
 
@@ -9146,8 +10382,9 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
       surface: session.surface,
       billingMode,
       isExternalApi: billingMode === 'external_api',
+      isGeminiExtraSub: billingMode === 'gemini_extra_sub',
       externalApiTurns: sExternalTurns,
-      billingSource: session.billingSource || (billingMode === 'external_api' ? 'vertex-ai' : 'subscription'),
+      billingSource: session.billingSource || (billingMode === 'external_api' ? 'vertex-ai' : billingMode === 'gemini_extra_sub' ? 'gemini-extra-sub' : 'subscription'),
       title: session.title,
       projectLabel: session.projectLabel,
       projectPath: session.projectPath,
@@ -9211,50 +10448,58 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
     })
     .sort((a, b) => b.costUsd - a.costUsd);
 
-  const projects = Array.from(projectMap.values())
+  const rankProjects = map => Array.from(map.values())
     .map(p => {
       const pool = p.inputTokens + p.cacheReadTokens;
       return {
         ...p,
         platforms: Array.from(p.platforms),
+        platformKeys: Array.from(p.platformKeys),
         cacheHitRate: pool > 0 ? Number(((p.cacheReadTokens / pool) * 100).toFixed(1)) : 0
       };
     })
     .sort((a, b) => b.costUsd - a.costUsd);
 
-  filteredSessions.sort((a, b) => b.lastTimestamp.localeCompare(a.lastTimestamp));
+  const projects = rankProjects(projectMap);
+  filteredSessions.sort((a, b) => Date.parse(b.lastTimestamp) - Date.parse(a.lastTimestamp));
 
-  let tierCostAll;
-  if (memoizedHeavyAgg.tierAllSig === sessionsSig && memoizedHeavyAgg.tierAll) {
-    tierCostAll = memoizedHeavyAgg.tierAll;
-  } else {
-    tierCostAll = {
-      turn: computeModelTierCostAnalysis(allSessions, { cutoffMs: 0, unit: 'turn' }),
-      prompt: computeModelTierCostAnalysis(allSessions, { cutoffMs: 0, unit: 'prompt' }),
-      session: computeModelTierCostAnalysis(allSessions, { cutoffMs: 0, unit: 'session' })
-    };
-    memoizedHeavyAgg.tierAllSig = sessionsSig;
-    memoizedHeavyAgg.tierAll = tierCostAll;
-  }
-  const tierCostPeriod =
-    cutoffMs > 0
-      ? {
-          turn: computeModelTierCostAnalysis(allSessions, { cutoffMs, unit: 'turn' }),
-          prompt: computeModelTierCostAnalysis(allSessions, { cutoffMs, unit: 'prompt' }),
-          session: computeModelTierCostAnalysis(allSessions, { cutoffMs, unit: 'session' })
-        }
-      : tierCostAll;
+  // Expensive historical analyses are only requested by the details dialog and CLI.
+  const analysis = {};
+  if (view === 'full') {
+    let tierCostAll;
+    if (memoizedHeavyAgg.tierAllSig === sessionsSig && memoizedHeavyAgg.tierAll) {
+      tierCostAll = memoizedHeavyAgg.tierAll;
+    } else {
+      tierCostAll = {
+        turn: computeModelTierCostAnalysis(allSessions, { cutoffMs: 0, unit: 'turn' }),
+        prompt: computeModelTierCostAnalysis(allSessions, { cutoffMs: 0, unit: 'prompt' }),
+        session: computeModelTierCostAnalysis(allSessions, { cutoffMs: 0, unit: 'session' })
+      };
+      memoizedHeavyAgg.tierAllSig = sessionsSig;
+      memoizedHeavyAgg.tierAll = tierCostAll;
+    }
+    const tierCostPeriod =
+      cutoffMs > 0
+        ? {
+            turn: computeModelTierCostAnalysis(allSessions, { cutoffMs, unit: 'turn' }),
+            prompt: computeModelTierCostAnalysis(allSessions, { cutoffMs, unit: 'prompt' }),
+            session: computeModelTierCostAnalysis(allSessions, { cutoffMs, unit: 'session' })
+          }
+        : tierCostAll;
 
-  let orchStatsAll;
-  if (memoizedHeavyAgg.orchAllSig === sessionsSig && memoizedHeavyAgg.orchAll) {
-    orchStatsAll = memoizedHeavyAgg.orchAll;
-  } else {
-    orchStatsAll = computeOrchestratorStats(allSessions, { cutoffMs: 0 });
-    memoizedHeavyAgg.orchAllSig = sessionsSig;
-    memoizedHeavyAgg.orchAll = orchStatsAll;
+    let orchStatsAll;
+    if (memoizedHeavyAgg.orchAllSig === sessionsSig && memoizedHeavyAgg.orchAll) {
+      orchStatsAll = memoizedHeavyAgg.orchAll;
+    } else {
+      orchStatsAll = computeOrchestratorStats(allSessions, { cutoffMs: 0 });
+      memoizedHeavyAgg.orchAllSig = sessionsSig;
+      memoizedHeavyAgg.orchAll = orchStatsAll;
+    }
+    const orchStatsPeriod =
+      cutoffMs > 0 ? computeOrchestratorStats(allSessions, { cutoffMs }) : orchStatsAll;
+    analysis.tierCostStats = { all: tierCostAll, period: tierCostPeriod };
+    analysis.orchestratorStats = { all: orchStatsAll, period: orchStatsPeriod };
   }
-  const orchStatsPeriod =
-    cutoffMs > 0 ? computeOrchestratorStats(allSessions, { cutoffMs }) : orchStatsAll;
 
   const scanDurationMs = Number((performance.now() - startPerf).toFixed(1));
 
@@ -9268,7 +10513,7 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
     settings,
     plansCatalog: activePricing.SUBSCRIPTION_PLANS || SUBSCRIPTION_PLANS,
     quotaStatus,
-    quotaResets: getQuotaResetsState(),
+    quotaResets: quotaResetsState,
     quotaSyncDiagnostics: { ...quotaSyncDiagnostics },
     todayStats: todayTotals,
     totals,
@@ -9276,22 +10521,13 @@ async function computeDashboardSnapshotInternal({ days = 30, tz = 'Asia/Shanghai
     annualDailySeries,
     hourlyCounts,
     models,
-    tierCostStats: {
-      all: tierCostAll,
-      period: tierCostPeriod
-    },
-    orchestratorStats: {
-      all: orchStatsAll,
-      period: orchStatsPeriod
-    },
+    ...analysis,
     modelRegistry: getModelRegistrySummary(),
     projects: projects.slice(0, 50),
+    projectsByPlatform: Object.fromEntries(Object.entries(platformProjects).map(([key, map]) => [
+      key, rankProjects(map).slice(0, 50)
+    ])),
     recentSessions: filteredSessions.slice(0, 100)
   };
-  memoizedHeavyAgg.lastSnapshots.set(snapCacheKey, {
-    createdAt: Date.now(),
-    dataSig: fullDataSig,
-    snapshot: snapshotResult
-  });
-  return snapshotResult;
+  return cacheSnapshot(snapCacheKey, fullDataSig, snapshotResult, nowMs, quotaExpiresAt);
 }

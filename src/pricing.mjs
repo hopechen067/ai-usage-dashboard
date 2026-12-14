@@ -3,7 +3,7 @@
 
 import { findModelOverride, loadOverrides, resolveUnknownModel } from './model-registry.mjs';
 
-export const PRICING_VERSION = 22;
+export const PRICING_VERSION = 23;
 
 // Gemini 4 Frontier (Carbon & Argon) Official Rates:
 // Thinking effort (low / medium / high / xhigh) uses the exact same unit price!
@@ -493,7 +493,7 @@ export const MODEL_PRICING = {
     longContextOutputMultiplier: 1.5
   },
 
-  // OpenAI Codex / GPT-6.2, GPT-6.1, GPT-6 & GPT-5.6 Official API Pricing
+  // OpenAI Codex / GPT-6.3, GPT-6.2, GPT-6.1, GPT-6 & GPT-5.6 Official API Pricing
   // Note: 'gpt-6.2-sol' is listed first among 'gpt-*' keys so unknown future 'gpt-*' models inherit its baseline rates.
   'gpt-6.2-sol': {
     label: 'GPT-6.2-Sol',
@@ -504,6 +504,19 @@ export const MODEL_PRICING = {
     cacheWritePer1M: 2.50,
     cacheReadPer1M: 0.10,
     quotaWeight: 1.0,
+    longContextThreshold: 272_000,
+    longContextInputMultiplier: 2.0,
+    longContextOutputMultiplier: 1.5
+  },
+  'gpt-6.3-astra': {
+    label: 'GPT-6.3-Astra',
+    family: 'GPT-6.3',
+    provider: 'OpenAI',
+    inputPer1M: 8.00,
+    outputPer1M: 40.0,
+    cacheWritePer1M: 10.00,
+    cacheReadPer1M: 0.40,
+    quotaWeight: 4.0,
     longContextThreshold: 272_000,
     longContextInputMultiplier: 2.0,
     longContextOutputMultiplier: 1.5
@@ -874,6 +887,7 @@ export function normalizeModelKey(rawModel = '') {
   if (m.includes('gpt-oss')) return 'gpt-oss-120b';
 
   // OpenAI Codex / GPT Family
+  if (/gpt[- ]6[.-]3[- ]astra/.test(m)) return 'gpt-6.3-astra';
   if (/gpt[- ]6[.-]2[- ]astra/.test(m)) return 'gpt-6.2-astra';
   if (/gpt[- ]6[.-]2[- ]sol/.test(m)) return 'gpt-6.2-sol';
   if (m.includes('gpt-6-astra') || m.includes('gpt-6 astra')) return 'gpt-6-astra';

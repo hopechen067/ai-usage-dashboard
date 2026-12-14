@@ -1,6 +1,6 @@
 # AI Usage & Quota Global Dashboard (`ai-usage-dashboard`)
 
-> **零外部依赖 (Zero-Dependency)** 的 **Claude Code / Claude Desktop** 与 **Google Antigravity** 全局 Token 消耗、API 等价成本、30 天订阅回本率（ROI）看板 + **Windows 原生桌面悬浮球 / 任务栏嵌入式 HUD**。
+> 本地汇总 Claude Code / Desktop、OpenAI Codex、Google Antigravity 和 OMP CLI 的 Token 用量、API 等价估值与订阅配额。提供网页看板、Windows 桌面悬浮球和任务栏监控条，无需安装第三方运行依赖。
 
 ![Node.js >= 22](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-339933?logo=node.js&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen)
@@ -9,7 +9,15 @@
 
 ---
 
-## 📸 界面预览 (Screenshots)
+## 订阅和实时监控
+
+- 在看板右上角打开 **管理订阅**，勾选 Claude Code、OpenAI Codex、AGY Gemini、AGY 第三方，点击 **保存订阅**。旧设置默认全部显示，选择保存在本机 `data/settings.json` 的 `visibleSubscriptions`。
+- 仅选一项时，桌面宽屏会把配额排成通栏。选择 **全部隐藏** 后，图表使用整行空间，桌面组件保留今日总量。隐藏不影响日志读取、历史记录或费用统计。OMP 的独立 Gemini 订阅明细跟随 Gemini 展示，不占用 Antigravity 配额。
+- 网页可见时每次读取完成约 10 秒后刷新，切回页面会检查数据时效。任务栏和悬浮球约每 15 秒读取一次。各平台官方配额有独立的同步周期。登录过期时，桌面平台名旁的星号提示数据可能过时。
+- 顶部周期按所选时区的自然日统计，包含今天。订阅回本倍数使用过去 30 × 24 小时的等价估值除以月费，5 小时和周配额按各自的重置时间计算。仅有总 Token 的 Codex 记录会估算输入、输出和缓存拆分。金额不代表实际账单。
+- 后台通过工作线程扫描。网页概览请求 `/api/snapshot?view=overview`，打开档位成本或编排分析才加载完整快照。桌面使用 `/api/monitor`，旧服务会回退到 `/api/snapshot?days=today`。运行 `npm test` 可验证读取、统计和接口。
+
+## 📸 旧版界面示例 (Screenshots)
 
 ### 1. 全局实时仪表盘（深色模式）
 ![Global Dashboard Dark](./docs/screenshots/dashboard-dark.png)
@@ -47,7 +55,7 @@
      - 鼠标悬停/点击展开 **完整 HUD 详情面板**（涵盖今日总消耗、Claude 5H/7D、Gemini 5H/7D、3P 5H/7D 进度条与倒计时）。
      - 支持明暗主题切换、三档不透明度调节、剩余%/已用%切换、系统托盘菜单及单实例唤醒。
 5. **极速增量缓存**
-   - 基于文件 `mtimeMs` + `size` 的增量解析缓存，首次全量扫描后毫秒级响应。
+   - Codex 追加日志会从 SQLite 保存的字节位置续读，校验文件身份和旧文件首尾各 4 KiB。检测到截断、替换或边界变化时会重新解析。中段被原地改写且随即追加时可能漏检。超过 8 MiB 的单行会跳过。
    - 所有个人配额与缓存数据均保存在本地 `data/` 目录（已默认加入 `.gitignore`，绝不上传云端）。
 
 ---
@@ -144,6 +152,7 @@ ai-usage-dashboard/
 │   └── voxel-orb.ico           # 多尺寸 Voxel HUD 图标
 ├── src/
 │   ├── server.mjs              # 零依赖 HTTP API 与静态资源服务 (默认端口 4321)
+│   ├── collector-worker.mjs    # 独立扫描线程，复用解析缓存与配额状态
 │   ├── collector.mjs           # 核心日志扫描、SQLite 解析、LanguageServer RPC 探测与配额对齐引擎
 │   ├── pricing.mjs             # 模型 Token 定价表、缓存节省计算与订阅套餐预算定义
 │   ├── cli.mjs                 # 命令行终端报表工具

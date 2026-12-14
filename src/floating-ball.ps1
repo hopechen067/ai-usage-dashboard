@@ -182,6 +182,18 @@ function New-Brush([string]$hex) {
   return [System.Windows.Media.BrushConverter]::new().ConvertFromString($hex)
 }
 
+function New-LinearBrush([double]$x1, [double]$y1, [double]$x2, [double]$y2, [array]$stops) {
+  $lgb = New-Object System.Windows.Media.LinearGradientBrush
+  $lgb.StartPoint = New-Object System.Windows.Point($x1, $y1)
+  $lgb.EndPoint = New-Object System.Windows.Point($x2, $y2)
+  foreach ($s in $stops) {
+    $col = [System.Windows.Media.ColorConverter]::ConvertFromString($s[1])
+    $lgb.GradientStops.Add((New-Object System.Windows.Media.GradientStop($col, [double]$s[0])))
+  }
+  $lgb.Freeze()
+  return $lgb
+}
+
 function Format-Tokens([double]$n) {
   if ($n -ge 1000000) { return ("{0:N2}M" -f ($n / 1000000.0)) }
   if ($n -ge 1000) { return ("{0:N1}K" -f ($n / 1000.0)) }
@@ -197,7 +209,7 @@ function Format-ResetCountdown([string]$isoStr, [int]$turns) {
     $target = [DateTimeOffset]::Parse($isoStr).ToLocalTime()
     $now = [DateTimeOffset]::Now
     $diff = $target - $now
-    if ($diff.TotalSeconds -le 0) { return $UI.noUsage }
+    if ($diff.TotalSeconds -le 0) { return $UI.expired }
     if ($diff.TotalDays -ge 1.0) {
       $d = [int][Math]::Floor($diff.TotalDays)
       $h = $diff.Hours
@@ -215,217 +227,141 @@ function Format-ResetCountdown([string]$isoStr, [int]$turns) {
   }
 }
 
-# Build Floating Ball / Taskbar Bar Window XAML
-$ballXaml = @"
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        WindowStyle="None"
-        AllowsTransparency="True"
-        Background="Transparent"
-        Topmost="True"
-        ShowInTaskbar="False"
-        ResizeMode="NoResize"
-        Width="440"
-        Height="44">
-  <Grid x:Name="BallOuterGrid" Margin="3,2,3,2">
-    <Border x:Name="BallRoot"
-            CornerRadius="8"
-            BorderThickness="1"
-            Background="#FA12141A"
-            BorderBrush="#222631"
-            Cursor="SizeAll">
-      <Border.Effect>
-        <DropShadowEffect BlurRadius="8" ShadowDepth="1.5" Direction="270" Color="#000000" Opacity="0.4"/>
-      </Border.Effect>
-      <Grid>
-        <!-- Mode A: Taskbar Horizontal Strip Layout (inside 48px Taskbar) -->
-        <Grid x:Name="TaskbarLayoutGrid" Margin="10,4,10,4" Visibility="Visible">
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="108"/>
-            <ColumnDefinition Width="9"/>
-            <ColumnDefinition Width="*"/>
-          </Grid.ColumnDefinitions>
+# Build the three views from the same ordered list of quota pools.
+$pools = [ordered]@{ C = 'claude'; O = 'gpt'; G = 'agy-gemini'; TP = 'agy-tp' }
+$poolNames = @{ C = 'Claude'; O = 'GPT'; G = 'Gemini'; TP = '3P' }
+$script:visiblePools = @($pools.Keys)
+$windowBase = @"
+xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize" ShowActivated="False"
+FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="12" Foreground="{DynamicResource Ink}"
+UseLayoutRounding="True" TextOptions.TextFormattingMode="Display"
+"@
 
-          <!-- Left: Today Summary Compact Strip -->
-          <StackPanel Grid.Column="0" VerticalAlignment="Center">
-            <Grid Margin="0,0,0,2">
-              <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
-                <Ellipse x:Name="TbStatusDot" Width="5.5" Height="5.5" Fill="#4E9F6E" Margin="0,0,5,0" VerticalAlignment="Center"/>
-                <TextBlock Text="TODAY" FontSize="8.5" FontWeight="Bold" Foreground="#8E95A2" FontFamily="Consolas" VerticalAlignment="Center"/>
-              </StackPanel>
-              <TextBlock x:Name="TbTodayTurns" Text="0T" FontSize="8.5" FontWeight="SemiBold" Foreground="#686F7C" FontFamily="Microsoft YaHei UI" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-            </Grid>
-            <Grid>
-              <TextBlock x:Name="TbTodayCost" Text="`$0.00" FontSize="12.5" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" HorizontalAlignment="Left" VerticalAlignment="Center"/>
-              <TextBlock x:Name="TbTodayTokens" Text="0" FontSize="8.5" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-            </Grid>
-          </StackPanel>
-
-          <!-- Divider -->
-          <Border x:Name="TbDivider" Grid.Column="1" Width="1" Background="#222631" Margin="3,3,4,3"/>
-
-          <!-- Right: 4 Horizontal Quota Pods (Claude 5H | GPT 5H | Gemini 5H | 3P 5H) -->
-          <UniformGrid Grid.Column="2" Rows="1" Columns="4" VerticalAlignment="Center">
-            <!-- Pod 1: Claude 5H -->
-            <StackPanel Margin="0,0,3.5,0" VerticalAlignment="Center">
-              <Grid Margin="0,0,0,3.5">
-                <TextBlock Text="C" FontSize="8.8" FontWeight="Bold" Foreground="#D97757" FontFamily="Consolas" HorizontalAlignment="Left" VerticalAlignment="Center"/>
-                <TextBlock x:Name="TbTextC" Text="--%" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-              </Grid>
-              <Border x:Name="TbTrackC" Height="4" CornerRadius="2" Background="#1D212B" BorderThickness="0">
-                <Border x:Name="TbFillC" HorizontalAlignment="Left" Width="0" CornerRadius="2" Background="#D97757"/>
-              </Border>
-            </StackPanel>
-
-            <!-- Pod 2: OpenAI / GPT 5H -->
-            <StackPanel Margin="2,0,2,0" VerticalAlignment="Center">
-              <Grid Margin="0,0,0,3.5">
-                <TextBlock Text="O" FontSize="8.8" FontWeight="Bold" Foreground="#10B981" FontFamily="Consolas" HorizontalAlignment="Left" VerticalAlignment="Center"/>
-                <TextBlock x:Name="TbTextO" Text="--%" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-              </Grid>
-              <Border x:Name="TbTrackO" Height="4" CornerRadius="2" Background="#1D212B" BorderThickness="0">
-                <Border x:Name="TbFillO" HorizontalAlignment="Left" Width="0" CornerRadius="2" Background="#10B981"/>
-              </Border>
-            </StackPanel>
-
-            <!-- Pod 3: Gemini 5H -->
-            <StackPanel Margin="2,0,2,0" VerticalAlignment="Center">
-              <Grid Margin="0,0,0,3.5">
-                <TextBlock Text="G" FontSize="8.8" FontWeight="Bold" Foreground="#5E97F6" FontFamily="Consolas" HorizontalAlignment="Left" VerticalAlignment="Center"/>
-                <TextBlock x:Name="TbTextG" Text="--%" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-              </Grid>
-              <Border x:Name="TbTrackG" Height="4" CornerRadius="2" Background="#1D212B" BorderThickness="0">
-                <Border x:Name="TbFillG" HorizontalAlignment="Left" Width="0" CornerRadius="2" Background="#5E97F6"/>
-              </Border>
-            </StackPanel>
-
-            <!-- Pod 4: 3P 5H -->
-            <StackPanel Margin="3.5,0,0,0" VerticalAlignment="Center">
-              <Grid Margin="0,0,0,3.5">
-                <TextBlock Text="3P" FontSize="8.8" FontWeight="Bold" Foreground="#8B95C9" FontFamily="Consolas" HorizontalAlignment="Left" VerticalAlignment="Center"/>
-                <TextBlock x:Name="TbTextTP" Text="--%" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-              </Grid>
-              <Border x:Name="TbTrackTP" Height="4" CornerRadius="2" Background="#1D212B" BorderThickness="0">
-                <Border x:Name="TbFillTP" HorizontalAlignment="Left" Width="0" CornerRadius="2" Background="#8B95C9"/>
-              </Border>
-            </StackPanel>
-          </UniformGrid>
-        </Grid>
-
-        <!-- Mode B: Free Floating Ball Layout (220x78) -->
-        <Grid x:Name="FloatLayoutGrid" Margin="10,6,10,6" Visibility="Collapsed">
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="70"/>
-            <ColumnDefinition Width="11"/>
-            <ColumnDefinition Width="*"/>
-          </Grid.ColumnDefinitions>
-
-          <!-- Left Today Summary Orb -->
-          <StackPanel Grid.Column="0" VerticalAlignment="Center">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,2">
-              <Ellipse x:Name="StatusDot" Width="5.5" Height="5.5" Fill="#4E9F6E" Margin="0,0,5,0" VerticalAlignment="Center"/>
-              <TextBlock x:Name="BallTodayLabel" Text="TODAY" FontSize="8.8" FontWeight="Bold" Foreground="#8E95A2" FontFamily="Consolas"/>
-            </StackPanel>
-            <TextBlock x:Name="BallTodayCost" Text="`$0.00" FontSize="13.5" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" Margin="0,0,0,1"/>
-            <TextBlock x:Name="BallTodayTurns" Text="0T" FontSize="8.5" FontWeight="SemiBold" Foreground="#686F7C" FontFamily="Microsoft YaHei UI"/>
-          </StackPanel>
-
-          <!-- Divider -->
-          <Border x:Name="BallDivider" Grid.Column="1" Width="1" Background="#222631" Margin="4,2,5,2"/>
-
-          <!-- Right 4 Mini Quota Bars (Claude 5H, GPT 5H, Gemini 5H, 3P 5H) -->
-          <StackPanel Grid.Column="2" VerticalAlignment="Center">
-            <!-- Row 1: Claude 5H -->
-            <Grid Margin="0,0,0,2.5">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="18"/>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="32"/>
-              </Grid.ColumnDefinitions>
-              <TextBlock Grid.Column="0" Text="C" FontSize="8.8" FontWeight="Bold" Foreground="#D97757" FontFamily="Consolas" VerticalAlignment="Center"/>
-              <Border x:Name="MiniTrackC" Grid.Column="1" Height="4" CornerRadius="2" Background="#1D212B" BorderThickness="0" VerticalAlignment="Center" Margin="2,0,4,0">
-                <Border x:Name="MiniFillC" HorizontalAlignment="Left" Width="0" CornerRadius="2" Background="#D97757"/>
-              </Border>
-              <TextBlock x:Name="MiniTextC" Grid.Column="2" Text="--%" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-            </Grid>
-
-            <!-- Row 2: GPT 5H -->
-            <Grid Margin="0,0,0,2.5">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="18"/>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="32"/>
-              </Grid.ColumnDefinitions>
-              <TextBlock Grid.Column="0" Text="O" FontSize="8.8" FontWeight="Bold" Foreground="#10B981" FontFamily="Consolas" VerticalAlignment="Center"/>
-              <Border x:Name="MiniTrackO" Grid.Column="1" Height="4" CornerRadius="2" Background="#1D212B" BorderThickness="0" VerticalAlignment="Center" Margin="2,0,4,0">
-                <Border x:Name="MiniFillO" HorizontalAlignment="Left" Width="0" CornerRadius="2" Background="#10B981"/>
-              </Border>
-              <TextBlock x:Name="MiniTextO" Grid.Column="2" Text="--%" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-            </Grid>
-
-            <!-- Row 3: Gemini 5H -->
-            <Grid Margin="0,0,0,2.5">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="18"/>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="32"/>
-              </Grid.ColumnDefinitions>
-              <TextBlock Grid.Column="0" Text="G" FontSize="8.8" FontWeight="Bold" Foreground="#5E97F6" FontFamily="Consolas" VerticalAlignment="Center"/>
-              <Border x:Name="MiniTrackG" Grid.Column="1" Height="4" CornerRadius="2" Background="#1D212B" BorderThickness="0" VerticalAlignment="Center" Margin="2,0,4,0">
-                <Border x:Name="MiniFillG" HorizontalAlignment="Left" Width="0" CornerRadius="2" Background="#5E97F6"/>
-              </Border>
-              <TextBlock x:Name="MiniTextG" Grid.Column="2" Text="--%" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-            </Grid>
-
-            <!-- Row 4: 3P 5H -->
-            <Grid>
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="18"/>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="32"/>
-              </Grid.ColumnDefinitions>
-              <TextBlock Grid.Column="0" Text="3P" FontSize="8.8" FontWeight="Bold" Foreground="#8B95C9" FontFamily="Consolas" VerticalAlignment="Center"/>
-              <Border x:Name="MiniTrackTP" Grid.Column="1" Height="4" CornerRadius="2" Background="#1D212B" BorderThickness="0" VerticalAlignment="Center" Margin="2,0,4,0">
-                <Border x:Name="MiniFillTP" HorizontalAlignment="Left" Width="0" CornerRadius="2" Background="#8B95C9"/>
-              </Border>
-              <TextBlock x:Name="MiniTextTP" Grid.Column="2" Text="--%" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" HorizontalAlignment="Right" VerticalAlignment="Center"/>
-            </Grid>
-          </StackPanel>
-        </Grid>
-      </Grid>
-    </Border>
+function New-MiniMeters([string]$prefix) {
+  foreach ($id in $pools.Keys) {
+@"
+<StackPanel x:Name="${prefix}Item$id" Width="82" Margin="6,3" VerticalAlignment="Center">
+  <Grid>
+    <TextBlock x:Name="${prefix}Label$id" Text="$($poolNames[$id])" Foreground="{DynamicResource Accent$id}" FontWeight="SemiBold"/>
+    <TextBlock x:Name="${prefix}Text$id" Text="—" HorizontalAlignment="Right" FontWeight="SemiBold"/>
   </Grid>
+  <Border Background="{DynamicResource Track}" Height="4" CornerRadius="2" Margin="0,4,0,0">
+    <Border x:Name="${prefix}Fill$id" HorizontalAlignment="Left" Width="0" CornerRadius="2"/>
+  </Border>
+</StackPanel>
+"@
+  }
+}
+
+$ballXaml = @"
+<Window $windowBase Width="528" Height="44">
+  <Border x:Name="BallRoot" TextElement.Foreground="{DynamicResource Ink}" BorderThickness="1.25" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource GlassRim}" Cursor="SizeAll">
+    <Border x:Name="BallInnerRim" BorderThickness="1" BorderBrush="{DynamicResource GlassInnerEdge}">
+      <Viewbox StretchDirection="DownOnly">
+        <Grid>
+          <StackPanel x:Name="TaskbarLayoutGrid" Orientation="Horizontal" Margin="11,2">
+            <Ellipse x:Name="TbStatusDot" Width="7" Height="7" Fill="{DynamicResource Muted}" Margin="0,0,7,0"/>
+            <StackPanel Width="109" VerticalAlignment="Center">
+              <DockPanel>
+                <TextBlock x:Name="TbMode" DockPanel.Dock="Right" VerticalAlignment="Center" FontSize="10" Foreground="{DynamicResource Muted}" Margin="3,0,2,0"/>
+                <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Left" Height="18">
+                  <TextBlock x:Name="TbTodayCost" Text="—" FontSize="15" FontWeight="Bold"/>
+                </Viewbox>
+              </DockPanel>
+              <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Left" Height="15">
+                <TextBlock x:Name="TbTodayTurns" Text="$($UI.syncing)" FontSize="11" Foreground="{DynamicResource Muted}"/>
+              </Viewbox>
+            </StackPanel>
+            <Border x:Name="TbDivider" Width="1" Margin="5,6,6,6" Background="{DynamicResource Divider}"/>
+            $(New-MiniMeters 'Tb')
+          </StackPanel>
+          <StackPanel x:Name="FloatLayoutGrid" Visibility="Collapsed" Margin="11,8">
+            <Grid Width="188" Height="28">
+              <StackPanel Orientation="Horizontal">
+                <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="{DynamicResource Muted}" Margin="5,0,6,0"/>
+                <TextBlock x:Name="BallLabel" Text="今日" VerticalAlignment="Center" Foreground="{DynamicResource Muted}"/>
+              </StackPanel>
+              <Viewbox HorizontalAlignment="Right" StretchDirection="DownOnly" MaxWidth="124" Margin="0,0,5,0">
+                <TextBlock x:Name="BallTodayCost" Text="—" FontSize="20" FontWeight="Bold"/>
+              </Viewbox>
+            </Grid>
+            <TextBlock x:Name="BallTodayTurns" Margin="5,0,5,3" Text="$($UI.syncing)" Foreground="{DynamicResource Muted}"/>
+            <Border x:Name="BallDivider" Height="1" Margin="5,4" Background="{DynamicResource Divider}"/>
+            <UniformGrid x:Name="FloatMeters" Columns="2">
+              $(New-MiniMeters 'Mini')
+            </UniformGrid>
+          </StackPanel>
+        </Grid>
+      </Viewbox>
+    </Border>
+  </Border>
 </Window>
 "@
 
-# Build Expanded Mini HUD Window XAML (Concentric Radii: 12px Root -> 8px Card -> 6px Pod/Button -> 4px Badge)
+function New-HudCards {
+  foreach ($id in $pools.Keys) {
+    $meters = foreach ($period in '5H','7D') {
+      $key = "$id$period"
+@"
+<Border x:Name="Box$key" Background="Transparent" Padding="6,0" ToolTip="右键同步重置时间">
+  <StackPanel>
+    <Grid>
+      <TextBlock x:Name="Title$key" Text="$period" Foreground="{DynamicResource Muted}"/>
+      <TextBlock x:Name="Pct$key" Text="—" HorizontalAlignment="Right" FontWeight="SemiBold"/>
+    </Grid>
+    <Border Background="{DynamicResource Track}" Height="5" CornerRadius="2.5" Margin="0,5">
+      <Border x:Name="Fill$key" HorizontalAlignment="Left" Width="0" CornerRadius="2.5"/>
+    </Border>
+    <DockPanel TextElement.Foreground="{DynamicResource Muted}">
+      <TextBlock x:Name="Reset$key" DockPanel.Dock="Right"/>
+      <TextBlock x:Name="Meta$key" TextTrimming="CharacterEllipsis" Margin="0,0,4,0"/>
+    </DockPanel>
+  </StackPanel>
+</Border>
+"@
+    }
+@"
+<Border x:Name="Card$id" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource PanelBorder}" BorderThickness="1" CornerRadius="16" Margin="0,7,0,0" Padding="9,9,9,10">
+  <StackPanel>
+    <DockPanel Margin="6,0,6,6">
+      <TextBlock Text="$($poolNames[$id])" Foreground="{DynamicResource Accent$id}" FontSize="13.5" FontWeight="Bold"/>
+      <TextBlock x:Name="Plan$id" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="{DynamicResource Muted}" FontSize="11.5" TextAlignment="Right" TextTrimming="CharacterEllipsis"/>
+    </DockPanel>
+    <UniformGrid Columns="2">$meters</UniformGrid>
+  </StackPanel>
+</Border>
+"@
+  }
+}
+
 $hudXaml = @"
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        WindowStyle="None"
-        AllowsTransparency="True"
-        Background="Transparent"
-        Topmost="True"
-        ShowInTaskbar="False"
-        ResizeMode="NoResize"
-        SizeToContent="Height"
-        Width="386">
+<Window $windowBase SizeToContent="Height" Width="422">
   <Window.Resources>
     <Style TargetType="Button">
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+      <Setter Property="Background" Value="{DynamicResource BtnBg}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource BtnRim}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="2.5"/>
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="BtnBorder"
-                    CornerRadius="6"
-                    Background="{TemplateBinding Background}"
-                    BorderBrush="{TemplateBinding BorderBrush}"
-                    BorderThickness="{TemplateBinding BorderThickness}"
-                    Padding="{TemplateBinding Padding}">
+            <Border x:Name="Frame" CornerRadius="15" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="BtnBorder" Property="Opacity" Value="0.86"/>
+                <Setter TargetName="Frame" Property="Background" Value="{DynamicResource BtnBgHover}"/>
+                <Setter TargetName="Frame" Property="BorderBrush" Value="{DynamicResource BtnRimHover}"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Frame" Property="Opacity" Value="0.72"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -433,404 +369,81 @@ $hudXaml = @"
       </Setter>
     </Style>
   </Window.Resources>
-  <Grid Margin="8">
-    <Border x:Name="HudRoot"
-            CornerRadius="12"
-            BorderThickness="1"
-            Background="#FC0B0C0F"
-            BorderBrush="#222631"
-            Padding="12">
-      <Border.Effect>
-        <DropShadowEffect BlurRadius="16" ShadowDepth="4" Direction="270" Color="#000000" Opacity="0.55"/>
-      </Border.Effect>
-      <StackPanel>
-        <!-- Top Header Bar -->
-        <Grid x:Name="HudHeaderBar" Background="Transparent" Cursor="SizeAll" Margin="0,0,0,8">
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-          </Grid.ColumnDefinitions>
-          <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-            <TextBlock x:Name="HudTitleText" Text="DeepMind // AI Usage" FontSize="11.5" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Microsoft YaHei UI" VerticalAlignment="Center"/>
-            <Border x:Name="SyncBadge" CornerRadius="4" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="6,1.5" Margin="7,0,0,0" VerticalAlignment="Center">
-              <TextBlock x:Name="SyncText" Text="SYNC..." FontSize="8.8" FontWeight="Bold" Foreground="#4E9F6E" FontFamily="Consolas"/>
-            </Border>
-          </StackPanel>
-          <StackPanel Grid.Column="1" Orientation="Horizontal">
-            <Button x:Name="BtnDockToggle" Content="TASKBAR" Height="22" Padding="8,0" FontSize="9.2" FontWeight="SemiBold" Foreground="#F1F3F5" Background="#181B22" BorderBrush="#262B38" BorderThickness="1" Cursor="Hand" Margin="0,0,4,0"/>
-            <Button x:Name="BtnCloseHud" Content="X" Width="22" Height="22" FontSize="10.5" FontWeight="Bold" Foreground="#8E95A2" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Cursor="Hand"/>
-          </StackPanel>
-        </Grid>
-
-        <!-- Action Toolbar Row -->
-        <UniformGrid Rows="1" Columns="5" Margin="0,0,0,8">
-          <Button x:Name="BtnModeToggle" Content="REM%" Height="24" FontSize="9.5" FontWeight="SemiBold" Foreground="#F1F3F5" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Cursor="Hand" Margin="0,0,3,0"/>
-          <Button x:Name="BtnPinToggle" Content="PIN" Height="24" FontSize="9.5" FontWeight="SemiBold" Foreground="#F1F3F5" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Cursor="Hand" Margin="1,0,3,0"/>
-          <Button x:Name="BtnThemeToggle" Content="THEME" Height="24" FontSize="9.5" FontWeight="SemiBold" Foreground="#F1F3F5" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Cursor="Hand" Margin="1,0,3,0"/>
-          <Button x:Name="BtnRefreshNow" Content="SYNC" Height="24" FontSize="9.5" FontWeight="SemiBold" Foreground="#F1F3F5" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Cursor="Hand" Margin="1,0,3,0"/>
-          <Button x:Name="BtnOpenWeb" Content="WEB" Height="24" FontSize="9.5" FontWeight="Bold" Foreground="#0B0C0F" Background="#F1F3F5" BorderBrush="#F1F3F5" BorderThickness="1" Cursor="Hand" Margin="1,0,0,0"/>
-        </UniformGrid>
-
-        <!-- Section 1: Today Live Spend Card (Unified Architectural Card Surface) -->
-        <Border x:Name="CardToday" CornerRadius="8" BorderThickness="1" Background="#12141A" BorderBrush="#222631" Padding="10,8" Margin="0,0,0,8">
-          <StackPanel>
-            <Grid Margin="0,0,0,6">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-              </Grid.ColumnDefinitions>
-              <StackPanel Grid.Column="0">
-                <TextBlock x:Name="TodayTitleText" Text="TODAY LIVE" FontSize="10" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Microsoft YaHei UI"/>
-                <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
-                  <TextBlock x:Name="HudTodayCost" Text="`$0.00" FontSize="18" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" VerticalAlignment="Bottom"/>
-                  <TextBlock x:Name="HudTodayMeta" Text="0T / 0 Tok" FontSize="10" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas" VerticalAlignment="Bottom" Margin="8,0,0,2"/>
-                </StackPanel>
+  <Border TextElement.Foreground="{DynamicResource Ink}" CornerRadius="24" BorderThickness="1.25" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource GlassRim}">
+    <Border CornerRadius="22.75" BorderThickness="1" BorderBrush="{DynamicResource GlassInnerEdge}" Padding="13,11,13,12">
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel>
+          <DockPanel Margin="2,0,0,9">
+            <Button x:Name="BtnCloseHud" DockPanel.Dock="Right" Width="28" Height="28" Content="×" FontSize="15" Margin="0"/>
+            <Grid x:Name="HudHeaderBar" Background="Transparent" Cursor="SizeAll">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Border Width="22" Height="22" CornerRadius="7" Background="{DynamicResource LogoBg}" Margin="0,0,8,0">
+                  <Viewbox Width="15" Height="15">
+                    <Canvas Width="32" Height="32">
+                      <Line X1="5" Y1="19" X2="5" Y2="13" Stroke="{DynamicResource LogoFg}" StrokeThickness="3.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                      <Line X1="12" Y1="25" X2="12" Y2="7" Stroke="{DynamicResource LogoFg}" StrokeThickness="3.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                      <Line X1="19" Y1="21" X2="19" Y2="11" Stroke="{DynamicResource LogoFg}" StrokeThickness="3.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                      <Line X1="26" Y1="17" X2="26" Y2="15" Stroke="{DynamicResource LogoFg}" StrokeThickness="3.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                    </Canvas>
+                  </Viewbox>
+                </Border>
+                <TextBlock Text="$($UI.hudTitle)" FontWeight="Bold" FontSize="15.5" VerticalAlignment="Center"/>
               </StackPanel>
-              <Border x:Name="TodaySavedBadge" Grid.Column="1" CornerRadius="4" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="6,2" VerticalAlignment="Top">
-                <TextBlock x:Name="HudTodaySaved" Text="`$0.00" FontSize="9" FontWeight="Bold" Foreground="#4E9F6E" FontFamily="Consolas"/>
-              </Border>
+              <TextBlock x:Name="SyncText" Text="$($UI.syncing)" Margin="0,0,10,0" FontSize="11.5" VerticalAlignment="Center" HorizontalAlignment="Right"/>
             </Grid>
-
-            <UniformGrid Rows="1" Columns="3">
-              <Border x:Name="PodTodayClaude" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="6,4" Margin="0,0,2.5,0">
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse Width="5" Height="5" Fill="#D97757" Margin="0,0,4,0" VerticalAlignment="Center"/>
-                    <TextBlock x:Name="LblTodayClaude" Text="Claude" FontSize="8.8" FontWeight="SemiBold" Foreground="#8E95A2" VerticalAlignment="Center"/>
-                  </StackPanel>
-                  <TextBlock x:Name="ValTodayClaude" Grid.Column="1" Text="`$0.00" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" VerticalAlignment="Center"/>
-                </Grid>
-              </Border>
-              <Border x:Name="PodTodayAgy" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="6,4" Margin="1.2,0,1.2,0">
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse Width="5" Height="5" Fill="#5E97F6" Margin="0,0,4,0" VerticalAlignment="Center"/>
-                    <TextBlock x:Name="LblTodayAgy" Text="AGY" FontSize="8.8" FontWeight="SemiBold" Foreground="#8E95A2" VerticalAlignment="Center"/>
-                  </StackPanel>
-                  <TextBlock x:Name="ValTodayAgy" Grid.Column="1" Text="`$0.00" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" VerticalAlignment="Center"/>
-                </Grid>
-              </Border>
-              <Border x:Name="PodTodayGpt" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="6,4" Margin="2.5,0,0,0">
-                <Grid>
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse Width="5" Height="5" Fill="#10B981" Margin="0,0,4,0" VerticalAlignment="Center"/>
-                    <TextBlock x:Name="LblTodayGpt" Text="GPT" FontSize="8.8" FontWeight="SemiBold" Foreground="#8E95A2" VerticalAlignment="Center"/>
-                  </StackPanel>
-                  <TextBlock x:Name="ValTodayGpt" Grid.Column="1" Text="`$0.00" FontSize="8.8" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Consolas" VerticalAlignment="Center"/>
-                </Grid>
-              </Border>
-            </UniformGrid>
-          </StackPanel>
-        </Border>
-
-        <!-- Section 2: Claude Code / Desktop Quota Card -->
-        <Border x:Name="CardClaude" CornerRadius="8" BorderThickness="1" Background="#12141A" BorderBrush="#222631" Padding="10,7" Margin="0,0,0,6">
-          <StackPanel>
-            <Grid Margin="0,0,0,5">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-              </Grid.ColumnDefinitions>
-              <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                <Ellipse Width="6" Height="6" Fill="#D97757" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                <TextBlock x:Name="ClaudeHeaderTitle" Text="Claude Code / Desktop" FontSize="10.2" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Microsoft YaHei UI" VerticalAlignment="Center"/>
-              </StackPanel>
-              <Border x:Name="ClaudeRoiBadge" Grid.Column="1" CornerRadius="4" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="6,1.5">
-                <TextBlock x:Name="ClaudeRoiText" Text="ROI --%" FontSize="8.8" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas"/>
-              </Border>
-            </Grid>
-
-            <UniformGrid Rows="1" Columns="2">
-              <!-- Claude 5H Box -->
-              <Border x:Name="BoxC5H" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="7,5" Margin="0,0,3,0">
-                <StackPanel>
-                  <Grid Margin="0,0,0,3.5">
-                    <TextBlock x:Name="TitleC5H" Text="5H" FontSize="9" FontWeight="SemiBold" Foreground="#8E95A2" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="PctC5H" Text="--%" FontSize="9" FontWeight="Bold" Foreground="#D97757" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                  <UniformGrid x:Name="BarC5H" Rows="1" Columns="12" Height="5" Margin="0,0,0,3.5"/>
-                  <Grid>
-                    <TextBlock x:Name="MetaC5H" Text="`$0/`$0" FontSize="8.5" Foreground="#686F7C" FontFamily="Consolas" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="ResetC5H" Text="--" FontSize="8.5" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                </StackPanel>
-              </Border>
-
-              <!-- Claude 7D Box -->
-              <Border x:Name="BoxC7D" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="7,5" Margin="3,0,0,0">
-                <StackPanel>
-                  <Grid Margin="0,0,0,3.5">
-                    <TextBlock x:Name="TitleC7D" Text="7D" FontSize="9" FontWeight="SemiBold" Foreground="#8E95A2" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="PctC7D" Text="--%" FontSize="9" FontWeight="Bold" Foreground="#D97757" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                  <UniformGrid x:Name="BarC7D" Rows="1" Columns="12" Height="5" Margin="0,0,0,3.5"/>
-                  <Grid>
-                    <TextBlock x:Name="MetaC7D" Text="`$0/`$0" FontSize="8.5" Foreground="#686F7C" FontFamily="Consolas" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="ResetC7D" Text="--" FontSize="8.5" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                </StackPanel>
-              </Border>
-            </UniformGrid>
-          </StackPanel>
-        </Border>
-
-        <!-- Section 2.5: OpenAI Codex / GPT Quota Card -->
-        <Border x:Name="CardGpt" CornerRadius="8" BorderThickness="1" Background="#12141A" BorderBrush="#222631" Padding="10,7" Margin="0,0,0,6">
-          <StackPanel>
-            <Grid Margin="0,0,0,5">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-              </Grid.ColumnDefinitions>
-              <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                <Ellipse Width="6" Height="6" Fill="#10B981" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                <TextBlock x:Name="GptHeaderTitle" Text="OpenAI Codex / GPT" FontSize="10.2" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Microsoft YaHei UI" VerticalAlignment="Center"/>
-              </StackPanel>
-              <Border x:Name="GptRoiBadge" Grid.Column="1" CornerRadius="4" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="6,1.5">
-                <TextBlock x:Name="GptRoiText" Text="ROI --%" FontSize="8.8" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas"/>
-              </Border>
-            </Grid>
-
-            <UniformGrid Rows="1" Columns="2">
-              <!-- GPT 5H Box -->
-              <Border x:Name="BoxO5H" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="7,5" Margin="0,0,3,0">
-                <StackPanel>
-                  <Grid Margin="0,0,0,3.5">
-                    <TextBlock x:Name="TitleO5H" Text="GPT 5H" FontSize="9" FontWeight="SemiBold" Foreground="#8E95A2" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="PctO5H" Text="--%" FontSize="9" FontWeight="Bold" Foreground="#10B981" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                  <UniformGrid x:Name="BarO5H" Rows="1" Columns="12" Height="5" Margin="0,0,0,3.5"/>
-                  <Grid>
-                    <TextBlock x:Name="MetaO5H" Text="`$0/`$0" FontSize="8.5" Foreground="#686F7C" FontFamily="Consolas" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="ResetO5H" Text="--" FontSize="8.5" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                </StackPanel>
-              </Border>
-
-              <!-- GPT 7D Box -->
-              <Border x:Name="BoxO7D" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="7,5" Margin="3,0,0,0">
-                <StackPanel>
-                  <Grid Margin="0,0,0,3.5">
-                    <TextBlock x:Name="TitleO7D" Text="GPT 7D" FontSize="9" FontWeight="SemiBold" Foreground="#8E95A2" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="PctO7D" Text="--%" FontSize="9" FontWeight="Bold" Foreground="#10B981" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                  <UniformGrid x:Name="BarO7D" Rows="1" Columns="12" Height="5" Margin="0,0,0,3.5"/>
-                  <Grid>
-                    <TextBlock x:Name="MetaO7D" Text="`$0/`$0" FontSize="8.5" Foreground="#686F7C" FontFamily="Consolas" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="ResetO7D" Text="--" FontSize="8.5" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                </StackPanel>
-              </Border>
-            </UniformGrid>
-          </StackPanel>
-        </Border>
-
-        <!-- Section 3: Google Antigravity Dual Pool Quota Card -->
-        <Border x:Name="CardAgy" CornerRadius="8" BorderThickness="1" Background="#12141A" BorderBrush="#222631" Padding="10,8" Margin="0,0,0,6">
-          <StackPanel>
-            <Grid Margin="0,0,0,6">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-              </Grid.ColumnDefinitions>
-              <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                <Ellipse Width="6" Height="6" Fill="#5E97F6" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                <TextBlock x:Name="AgyHeaderTitle" Text="Google Antigravity" FontSize="10.5" FontWeight="Bold" Foreground="#F1F3F5" FontFamily="Microsoft YaHei UI" VerticalAlignment="Center"/>
-              </StackPanel>
-              <Border x:Name="AgyRoiBadge" Grid.Column="1" CornerRadius="4" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="6,1.5">
-                <TextBlock x:Name="AgyRoiText" Text="ROI --%" FontSize="9" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas"/>
-              </Border>
-            </Grid>
-
-            <UniformGrid Rows="2" Columns="2">
-              <!-- Gemini 5H Box -->
-              <Border x:Name="BoxG5H" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="7,5.5" Margin="0,0,3,5">
-                <StackPanel>
-                  <Grid Margin="0,0,0,4">
-                    <TextBlock x:Name="TitleG5H" Text="Gemini 5H" FontSize="9.2" FontWeight="SemiBold" Foreground="#8E95A2" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="PctG5H" Text="--%" FontSize="9.2" FontWeight="Bold" Foreground="#5E97F6" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                  <UniformGrid x:Name="BarG5H" Rows="1" Columns="12" Height="5" Margin="0,0,0,4"/>
-                  <Grid>
-                    <TextBlock x:Name="MetaG5H" Text="`$0/`$0" FontSize="8.5" Foreground="#686F7C" FontFamily="Consolas" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="ResetG5H" Text="--" FontSize="8.5" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                </StackPanel>
-              </Border>
-
-              <!-- Gemini 7D Box -->
-              <Border x:Name="BoxG7D" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="7,5.5" Margin="3,0,0,5">
-                <StackPanel>
-                  <Grid Margin="0,0,0,4">
-                    <TextBlock x:Name="TitleG7D" Text="Gemini 7D" FontSize="9.2" FontWeight="SemiBold" Foreground="#8E95A2" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="PctG7D" Text="--%" FontSize="9.2" FontWeight="Bold" Foreground="#5E97F6" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                  <UniformGrid x:Name="BarG7D" Rows="1" Columns="12" Height="5" Margin="0,0,0,4"/>
-                  <Grid>
-                    <TextBlock x:Name="MetaG7D" Text="`$0/`$0" FontSize="8.5" Foreground="#686F7C" FontFamily="Consolas" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="ResetG7D" Text="--" FontSize="8.5" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                </StackPanel>
-              </Border>
-
-              <!-- 3P 5H Box -->
-              <Border x:Name="BoxTP5H" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="7,5.5" Margin="0,0,3,0">
-                <StackPanel>
-                  <Grid Margin="0,0,0,4">
-                    <TextBlock x:Name="TitleTP5H" Text="3P 5H" FontSize="9.2" FontWeight="SemiBold" Foreground="#8E95A2" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="PctTP5H" Text="--%" FontSize="9.2" FontWeight="Bold" Foreground="#8B95C9" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                  <UniformGrid x:Name="BarTP5H" Rows="1" Columns="12" Height="5" Margin="0,0,0,4"/>
-                  <Grid>
-                    <TextBlock x:Name="MetaTP5H" Text="`$0/`$0" FontSize="8.5" Foreground="#686F7C" FontFamily="Consolas" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="ResetTP5H" Text="--" FontSize="8.5" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                </StackPanel>
-              </Border>
-
-              <!-- 3P 7D Box -->
-              <Border x:Name="BoxTP7D" CornerRadius="6" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Padding="7,5.5" Margin="3,0,0,0">
-                <StackPanel>
-                  <Grid Margin="0,0,0,4">
-                    <TextBlock x:Name="TitleTP7D" Text="3P 7D" FontSize="9.2" FontWeight="SemiBold" Foreground="#8E95A2" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="PctTP7D" Text="--%" FontSize="9.2" FontWeight="Bold" Foreground="#8B95C9" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                  <UniformGrid x:Name="BarTP7D" Rows="1" Columns="12" Height="5" Margin="0,0,0,4"/>
-                  <Grid>
-                    <TextBlock x:Name="MetaTP7D" Text="`$0/`$0" FontSize="8.5" Foreground="#686F7C" FontFamily="Consolas" HorizontalAlignment="Left"/>
-                    <TextBlock x:Name="ResetTP7D" Text="--" FontSize="8.5" FontWeight="SemiBold" Foreground="#8E95A2" FontFamily="Consolas" HorizontalAlignment="Right"/>
-                  </Grid>
-                </StackPanel>
-              </Border>
-            </UniformGrid>
-          </StackPanel>
-        </Border>
-
-        <!-- Bottom Footer Bar -->
-        <Grid Margin="0,2,0,0">
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-          </Grid.ColumnDefinitions>
-          <TextBlock x:Name="FooterHintText" Grid.Column="0" Text="15s LIVE" FontSize="8.8" Foreground="#686F7C" VerticalAlignment="Center"/>
-          <StackPanel Grid.Column="1" Orientation="Horizontal">
-            <Button x:Name="BtnOpacity" Content="100%" Height="20" Padding="7,0" FontSize="8.8" Foreground="#8E95A2" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Cursor="Hand" Margin="0,0,4,0"/>
-            <Button x:Name="BtnExitApp" Content="EXIT" Height="20" Padding="7,0" FontSize="8.8" Foreground="#D95C5C" Background="#181B22" BorderBrush="#222631" BorderThickness="1" Cursor="Hand"/>
-          </StackPanel>
-        </Grid>
-      </StackPanel>
+          </DockPanel>
+          <Border Background="{DynamicResource Summary}" BorderBrush="{DynamicResource SummaryBorder}" BorderThickness="1" CornerRadius="16" Padding="14,11">
+            <StackPanel>
+              <Grid>
+                <TextBlock Text="$($UI.todayTitle)" Foreground="{DynamicResource Muted}" FontSize="11.5"/>
+                <TextBlock x:Name="HudTodayMeta" HorizontalAlignment="Right" Foreground="{DynamicResource Muted}" FontSize="11.5"/>
+              </Grid>
+              <DockPanel Margin="0,2,0,8">
+                <TextBlock x:Name="HudTodaySaved" DockPanel.Dock="Right" VerticalAlignment="Center" Foreground="{DynamicResource AccentO}" FontWeight="SemiBold"/>
+                <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Left" Height="34">
+                  <TextBlock x:Name="HudTodayCost" Text="—" FontSize="26" FontWeight="Bold"/>
+                </Viewbox>
+              </DockPanel>
+              <UniformGrid Columns="3">
+                $(foreach ($name in 'Claude','Gpt','Agy') {
+                  "<StackPanel><TextBlock Text='$($UI.("today$name"))' Foreground='{DynamicResource Muted}' FontSize='11'/><TextBlock x:Name='ValToday$name' Text='—' FontWeight='SemiBold' FontSize='14'/></StackPanel>"
+                })
+              </UniformGrid>
+            </StackPanel>
+          </Border>
+          $(New-HudCards)
+          <UniformGrid Columns="4" Margin="-2.5,9,-2.5,0">
+            <Button x:Name="BtnDockToggle"/>
+            <Button x:Name="BtnModeToggle"/>
+            <Button x:Name="BtnPinToggle"/>
+            <Button x:Name="BtnOpacity"/>
+            <Button x:Name="BtnThemeToggle" Content="$($UI.btnTheme)"/>
+            <Button x:Name="BtnRefreshNow" Content="$($UI.btnRefresh)"/>
+            <Button x:Name="BtnOpenWeb" Content="$($UI.btnWeb)" Foreground="{DynamicResource AccentO}"/>
+            <Button x:Name="BtnExitApp" Content="$($UI.btnExit)"/>
+          </UniformGrid>
+          <TextBlock Text="$($UI.footerHint)" Margin="0,8,0,0" FontSize="10.5" HorizontalAlignment="Center" Foreground="{DynamicResource Muted}"/>
+        </StackPanel>
+      </ScrollViewer>
     </Border>
-  </Grid>
+  </Border>
 </Window>
 "@
 
-$ballReader = New-Object System.Xml.XmlNodeReader ([xml]$ballXaml)
-$ballWin = [Windows.Markup.XamlReader]::Load($ballReader)
-
-$hudReader = New-Object System.Xml.XmlNodeReader ([xml]$hudXaml)
-$hudWin = [Windows.Markup.XamlReader]::Load($hudReader)
-
-# Bind named controls in Ball Window
-$ctrlBall = @{}
-foreach ($name in @(
-  'BallOuterGrid', 'BallRoot', 'TaskbarLayoutGrid', 'FloatLayoutGrid',
-  'TbStatusDot', 'TbTodayTurns', 'TbTodayCost', 'TbTodayTokens', 'TbDivider',
-  'TbTrackC', 'TbFillC', 'TbTextC', 'TbTrackO', 'TbFillO', 'TbTextO', 'TbTrackG', 'TbFillG', 'TbTextG', 'TbTrackTP', 'TbFillTP', 'TbTextTP',
-  'StatusDot', 'BallTodayLabel', 'BallTodayCost', 'BallTodayTurns',
-  'BallDivider', 'MiniTrackC', 'MiniFillC', 'MiniTextC', 'MiniTrackO', 'MiniFillO', 'MiniTextO',
-  'MiniTrackG', 'MiniFillG', 'MiniTextG', 'MiniTrackTP', 'MiniFillTP', 'MiniTextTP'
-)) {
-  $ctrlBall[$name] = $ballWin.FindName($name)
-}
-
-# Bind named controls in HUD Window
-$ctrlHud = @{}
-foreach ($name in @(
-  'HudRoot', 'HudHeaderBar', 'HudTitleText', 'SyncBadge', 'SyncText', 'BtnDockToggle', 'BtnCloseHud',
-  'BtnModeToggle', 'BtnPinToggle', 'BtnThemeToggle', 'BtnRefreshNow', 'BtnOpenWeb',
-  'CardToday', 'TodayTitleText', 'HudTodayCost', 'HudTodayMeta', 'HudTodaySaved',
-  'PodTodayClaude', 'LblTodayClaude', 'ValTodayClaude',
-  'PodTodayAgy', 'LblTodayAgy', 'ValTodayAgy',
-  'PodTodayGpt', 'LblTodayGpt', 'ValTodayGpt',
-  'CardClaude', 'ClaudeHeaderTitle', 'ClaudeRoiBadge', 'ClaudeRoiText',
-  'BoxC5H', 'TitleC5H', 'PctC5H', 'BarC5H', 'MetaC5H', 'ResetC5H',
-  'BoxC7D', 'TitleC7D', 'PctC7D', 'BarC7D', 'MetaC7D', 'ResetC7D',
-  'CardGpt', 'GptHeaderTitle', 'GptRoiBadge', 'GptRoiText',
-  'BoxO5H', 'TitleO5H', 'PctO5H', 'BarO5H', 'MetaO5H', 'ResetO5H',
-  'BoxO7D', 'TitleO7D', 'PctO7D', 'BarO7D', 'MetaO7D', 'ResetO7D',
-  'CardAgy', 'AgyHeaderTitle', 'AgyRoiBadge', 'AgyRoiText',
-  'BoxG5H', 'TitleG5H', 'PctG5H', 'BarG5H', 'MetaG5H', 'ResetG5H',
-  'BoxG7D', 'TitleG7D', 'PctG7D', 'BarG7D', 'MetaG7D', 'ResetG7D',
-  'BoxTP5H', 'TitleTP5H', 'PctTP5H', 'BarTP5H', 'MetaTP5H', 'ResetTP5H',
-  'BoxTP7D', 'TitleTP7D', 'PctTP7D', 'BarTP7D', 'MetaTP7D', 'ResetTP7D',
-  'FooterHintText', 'BtnOpacity', 'BtnExitApp'
-)) {
-  $ctrlHud[$name] = $hudWin.FindName($name)
-}
-
-# Apply localized UTF-8 labels from floating-ball-ui.json
-$ctrlHud.HudTitleText.Text = $UI.hudTitle
-$ctrlHud.SyncText.Text = $UI.syncing
-$ctrlHud.BtnCloseHud.Content = $UI.btnClose
-$ctrlHud.BtnThemeToggle.Content = $UI.btnTheme
-$ctrlHud.BtnRefreshNow.Content = $UI.btnRefresh
-$ctrlHud.BtnOpenWeb.Content = $UI.btnWeb
-$ctrlHud.TodayTitleText.Text = $UI.todayTitle
-$ctrlHud.LblTodayClaude.Text = $UI.todayClaude
-$ctrlHud.LblTodayAgy.Text = $UI.todayAgy
-$ctrlHud.LblTodayGpt.Text = $UI.todayGpt
-$ctrlHud.ClaudeHeaderTitle.Text = $UI.claudeTitle
-$ctrlHud.GptHeaderTitle.Text = $UI.gptTitle
-$ctrlHud.AgyHeaderTitle.Text = $UI.agyTitle
-$ctrlHud.TitleC5H.Text = $UI.c5h
-$ctrlHud.TitleC7D.Text = $UI.c7d
-$ctrlHud.TitleO5H.Text = $UI.o5h
-$ctrlHud.TitleO7D.Text = $UI.o7d
-$ctrlHud.TitleG5H.Text = $UI.g5h
-$ctrlHud.TitleG7D.Text = $UI.g7d
-$ctrlHud.TitleTP5H.Text = $UI.tp5h
-$ctrlHud.TitleTP7D.Text = $UI.tp7d
-$ctrlHud.FooterHintText.Text = $UI.footerHint
-$ctrlHud.BtnExitApp.Content = $UI.btnExit
-
-# Pre-create 12 Voxel cells in each UniformGrid bar
-$voxelBars = @{
-  C5H  = @()
-  C7D  = @()
-  O5H  = @()
-  O7D  = @()
-  G5H  = @()
-  G7D  = @()
-  TP5H = @()
-  TP7D = @()
-}
-
-foreach ($key in @('C5H', 'C7D', 'O5H', 'O7D', 'G5H', 'G7D', 'TP5H', 'TP7D')) {
-  $grid = $ctrlHud["Bar$key"]
-  $grid.Children.Clear()
-  $cells = @()
-  for ($i = 0; $i -lt 12; $i++) {
-    $cell = New-Object System.Windows.Controls.Border
-    $cell.CornerRadius = New-Object System.Windows.CornerRadius(1.5)
-    $cell.Margin = New-Object System.Windows.Thickness(1, 0, 1, 0)
-    $cell.Background = New-Brush "#222631"
-    $grid.Children.Add($cell) | Out-Null
-    $cells += $cell
+function Read-WidgetWindow([xml]$markup, $controls) {
+  $window = [Windows.Markup.XamlReader]::Load([System.Xml.XmlNodeReader]::new($markup))
+  foreach ($node in $markup.SelectNodes('//*[@*[local-name()="Name"]]')) {
+    $name = $node.GetAttribute('x:Name')
+    $controls[$name] = $window.FindName($name)
   }
-  $voxelBars[$key] = $cells
+  return $window
 }
+
+$ctrlBall = @{}
+$ctrlHud = @{}
+$ballWin = Read-WidgetWindow $ballXaml $ctrlBall
+$hudWin = Read-WidgetWindow $hudXaml $ctrlHud
+
 
 function Update-ButtonsState {
   if ($state.showRemaining) {
@@ -839,24 +452,10 @@ function Update-ButtonsState {
     $ctrlHud.BtnModeToggle.Content = $UI.btnModeUsed
   }
 
-  $isLight = ($state.theme -eq 'light')
-  if ($state.pinned) {
-    $ctrlHud.BtnPinToggle.Content = $UI.btnPinOn
-    $ctrlHud.BtnPinToggle.BorderBrush = if ($isLight) { New-Brush "#94A3B8" } else { New-Brush "#5E6470" }
-  } else {
-    $ctrlHud.BtnPinToggle.Content = $UI.btnPinOff
-    $ctrlHud.BtnPinToggle.BorderBrush = if ($isLight) { New-Brush "#DCE3EE" } else { New-Brush "#222631" }
-  }
-
-  if ($state.dockMode -eq 'taskbar') {
-    $ctrlHud.BtnDockToggle.Content = $UI.btnDockFloat
-    $ctrlHud.BtnDockToggle.Foreground = if ($isLight) { New-Brush "#111318" } else { New-Brush "#F1F3F5" }
-    $ctrlHud.BtnDockToggle.BorderBrush = if ($isLight) { New-Brush "#CBD5E1" } else { New-Brush "#2E3342" }
-  } else {
-    $ctrlHud.BtnDockToggle.Content = $UI.btnDockTaskbar
-    $ctrlHud.BtnDockToggle.Foreground = if ($isLight) { New-Brush "#2563EB" } else { New-Brush "#5E97F6" }
-    $ctrlHud.BtnDockToggle.BorderBrush = if ($isLight) { New-Brush "#BFDBFE" } else { New-Brush "#2B3C5E" }
-  }
+  $ctrlHud.BtnPinToggle.Content = if ($state.pinned) { $UI.btnPinOn } else { $UI.btnPinOff }
+  $ctrlHud.BtnPinToggle.BorderBrush = if ($state.pinned) { $hudWin.Resources['AccentO'] } else { $hudWin.Resources['BtnRim'] }
+  $ctrlHud.BtnPinToggle.Background = if ($state.pinned) { $hudWin.Resources['BtnActiveBg'] } else { $hudWin.Resources['BtnBg'] }
+  $ctrlHud.BtnDockToggle.Content = if ($state.dockMode -eq 'taskbar') { $UI.btnDockFloat } else { $UI.btnDockTaskbar }
 
   $opPct = [int][Math]::Round($opacityLevels[$state.opacityIndex] * 100)
   $ctrlHud.BtnOpacity.Content = "$($UI.opacityLabel)${opPct}%"
@@ -866,154 +465,117 @@ function Update-ButtonsState {
 
 function Apply-Theme {
   $isLight = ($state.theme -eq 'light')
-  if ($isLight) {
-    $ctrlBall.BallRoot.Background = New-Brush "#FCFFFFFF"
-    $ctrlBall.BallRoot.BorderBrush = New-Brush "#DCE3EE"
-    $ctrlBall.BallDivider.Background = New-Brush "#E2E8F0"
-    $ctrlBall.TbDivider.Background = New-Brush "#E2E8F0"
-    $ctrlBall.BallTodayCost.Foreground = New-Brush "#111318"
-    $ctrlBall.TbTodayCost.Foreground = New-Brush "#111318"
-    foreach ($k in @('MiniTextC', 'MiniTextO', 'MiniTextG', 'MiniTextTP', 'TbTextC', 'TbTextO', 'TbTextG', 'TbTextTP')) {
-      $ctrlBall[$k].Foreground = New-Brush "#111318"
-    }
-    foreach ($k in @('MiniTrackC', 'MiniTrackO', 'MiniTrackG', 'MiniTrackTP', 'TbTrackC', 'TbTrackO', 'TbTrackG', 'TbTrackTP')) {
-      $ctrlBall[$k].Background = New-Brush "#E2E8F0"
-    }
-
-    $ctrlHud.HudRoot.Background = New-Brush "#FCFAFBFD"
-    $ctrlHud.HudRoot.BorderBrush = New-Brush "#DCE3EE"
-    $ctrlHud.HudTitleText.Foreground = New-Brush "#111318"
-    $ctrlHud.CardToday.Background = New-Brush "#FFFFFF"
-    $ctrlHud.CardToday.BorderBrush = New-Brush "#DCE3EE"
-    $ctrlHud.HudTodayCost.Foreground = New-Brush "#111318"
-    $ctrlHud.PodTodayClaude.Background = New-Brush "#F3F4F6"
-    $ctrlHud.PodTodayClaude.BorderBrush = New-Brush "#E2E8F0"
-    $ctrlHud.ValTodayClaude.Foreground = New-Brush "#111318"
-    $ctrlHud.PodTodayAgy.Background = New-Brush "#F3F4F6"
-    $ctrlHud.PodTodayAgy.BorderBrush = New-Brush "#E2E8F0"
-    $ctrlHud.ValTodayAgy.Foreground = New-Brush "#111318"
-    $ctrlHud.PodTodayGpt.Background = New-Brush "#F3F4F6"
-    $ctrlHud.PodTodayGpt.BorderBrush = New-Brush "#E2E8F0"
-    $ctrlHud.ValTodayGpt.Foreground = New-Brush "#111318"
-
-    $ctrlHud.CardClaude.Background = New-Brush "#FFFFFF"
-    $ctrlHud.CardClaude.BorderBrush = New-Brush "#DCE3EE"
-    $ctrlHud.ClaudeHeaderTitle.Foreground = New-Brush "#111318"
-    $ctrlHud.CardGpt.Background = New-Brush "#FFFFFF"
-    $ctrlHud.CardGpt.BorderBrush = New-Brush "#DCE3EE"
-    $ctrlHud.GptHeaderTitle.Foreground = New-Brush "#111318"
-    $ctrlHud.CardAgy.Background = New-Brush "#FFFFFF"
-    $ctrlHud.CardAgy.BorderBrush = New-Brush "#DCE3EE"
-    $ctrlHud.AgyHeaderTitle.Foreground = New-Brush "#111318"
-
-    foreach ($b in @('BoxC5H', 'BoxC7D', 'BoxO5H', 'BoxO7D', 'BoxG5H', 'BoxG7D', 'BoxTP5H', 'BoxTP7D')) {
-      $ctrlHud[$b].Background = New-Brush "#F3F4F6"
-      $ctrlHud[$b].BorderBrush = New-Brush "#E2E8F0"
-    }
-    foreach ($t in @('TitleC5H', 'TitleC7D', 'TitleO5H', 'TitleO7D', 'TitleG5H', 'TitleG7D', 'TitleTP5H', 'TitleTP7D', 'ResetC5H', 'ResetC7D', 'ResetO5H', 'ResetO7D', 'ResetG5H', 'ResetG7D', 'ResetTP5H', 'ResetTP7D')) {
-      $ctrlHud[$t].Foreground = New-Brush "#525866"
+  $colors = if ($isLight) {
+    @{
+      Ink='#111318'; Muted='#525866'; Divider='#1C0F172A'; Track='#180F172A'
+      Edge='#260F172A'; Panel='#B8FFFFFF'; PanelBorder='#200F172A'; SummaryBorder='#2A008974'
+      LogoBg='#16181D'; LogoFg='#FAFAFA'
+      AccentC='#CE602F'; AccentO='#008974'; AccentG='#3569D9'; AccentTP='#8252C8'; Warning='#905200'; Error='#AC2334'
     }
   } else {
-    $ctrlBall.BallRoot.Background = New-Brush "#FA12141A"
-    $ctrlBall.BallRoot.BorderBrush = New-Brush "#222631"
-    $ctrlBall.BallDivider.Background = New-Brush "#222631"
-    $ctrlBall.TbDivider.Background = New-Brush "#222631"
-    $ctrlBall.BallTodayCost.Foreground = New-Brush "#F1F3F5"
-    $ctrlBall.TbTodayCost.Foreground = New-Brush "#F1F3F5"
-    foreach ($k in @('MiniTextC', 'MiniTextO', 'MiniTextG', 'MiniTextTP', 'TbTextC', 'TbTextO', 'TbTextG', 'TbTextTP')) {
-      $ctrlBall[$k].Foreground = New-Brush "#F1F3F5"
-    }
-    foreach ($k in @('MiniTrackC', 'MiniTrackO', 'MiniTrackG', 'MiniTrackTP', 'TbTrackC', 'TbTrackO', 'TbTrackG', 'TbTrackTP')) {
-      $ctrlBall[$k].Background = New-Brush "#1D212B"
-    }
-
-    $ctrlHud.HudRoot.Background = New-Brush "#FC0B0C0F"
-    $ctrlHud.HudRoot.BorderBrush = New-Brush "#222631"
-    $ctrlHud.HudTitleText.Foreground = New-Brush "#F1F3F5"
-    $ctrlHud.CardToday.Background = New-Brush "#12141A"
-    $ctrlHud.CardToday.BorderBrush = New-Brush "#222631"
-    $ctrlHud.HudTodayCost.Foreground = New-Brush "#F1F3F5"
-    $ctrlHud.PodTodayClaude.Background = New-Brush "#181B22"
-    $ctrlHud.PodTodayClaude.BorderBrush = New-Brush "#222631"
-    $ctrlHud.ValTodayClaude.Foreground = New-Brush "#F1F3F5"
-    $ctrlHud.PodTodayAgy.Background = New-Brush "#181B22"
-    $ctrlHud.PodTodayAgy.BorderBrush = New-Brush "#222631"
-    $ctrlHud.ValTodayAgy.Foreground = New-Brush "#F1F3F5"
-    $ctrlHud.PodTodayGpt.Background = New-Brush "#181B22"
-    $ctrlHud.PodTodayGpt.BorderBrush = New-Brush "#222631"
-    $ctrlHud.ValTodayGpt.Foreground = New-Brush "#F1F3F5"
-
-    $ctrlHud.CardClaude.Background = New-Brush "#12141A"
-    $ctrlHud.CardClaude.BorderBrush = New-Brush "#222631"
-    $ctrlHud.ClaudeHeaderTitle.Foreground = New-Brush "#F1F3F5"
-    $ctrlHud.CardGpt.Background = New-Brush "#12141A"
-    $ctrlHud.CardGpt.BorderBrush = New-Brush "#222631"
-    $ctrlHud.GptHeaderTitle.Foreground = New-Brush "#F1F3F5"
-    $ctrlHud.CardAgy.Background = New-Brush "#12141A"
-    $ctrlHud.CardAgy.BorderBrush = New-Brush "#222631"
-    $ctrlHud.AgyHeaderTitle.Foreground = New-Brush "#F1F3F5"
-
-    foreach ($b in @('BoxC5H', 'BoxC7D', 'BoxO5H', 'BoxO7D', 'BoxG5H', 'BoxG7D', 'BoxTP5H', 'BoxTP7D')) {
-      $ctrlHud[$b].Background = New-Brush "#181B22"
-      $ctrlHud[$b].BorderBrush = New-Brush "#222631"
-    }
-    foreach ($t in @('TitleC5H', 'TitleC7D', 'TitleO5H', 'TitleO7D', 'TitleG5H', 'TitleG7D', 'TitleTP5H', 'TitleTP7D', 'ResetC5H', 'ResetC7D', 'ResetO5H', 'ResetO7D', 'ResetG5H', 'ResetG7D', 'ResetTP5H', 'ResetTP7D')) {
-      $ctrlHud[$t].Foreground = New-Brush "#8E95A2"
+    @{
+      Ink='#FAFAFA'; Muted='#A8AEBC'; Divider='#20FFFFFF'; Track='#20FFFFFF'
+      Edge='#2AFFFFFF'; Panel='#D40D0E12'; PanelBorder='#18FFFFFF'; SummaryBorder='#24FFFFFF'
+      LogoBg='#F2F4F8'; LogoFg='#090A0D'
+      AccentC='#FFA070'; AccentO='#51DBBD'; AccentG='#7DA8FF'; AccentTP='#BA94FF'; Warning='#FFC15B'; Error='#FF8993'
     }
   }
+
+  $richBrushes = if ($isLight) {
+    @{
+      Surface        = New-LinearBrush 0 0 0 1 @(@(0.0,'#EEFAFBFD'), @(0.55,'#EEF2F6FB'), @(1.0,'#F2E9EFF7'))
+      GlassRim       = New-LinearBrush 0 0 1 1 @(@(0.0,'#FFFFFFFF'), @(0.16,'#C4C4E6FF'), @(0.42,'#44FFFFFF'), @(0.68,'#38FFFFFF'), @(0.86,'#A4D8C6FF'), @(1.0,'#F4FFFFFF'))
+      GlassInnerEdge = New-LinearBrush 0 0 0 1 @(@(0.0,'#D8FFFFFF'), @(0.16,'#00FFFFFF'), @(0.84,'#00FFFFFF'), @(1.0,'#68FFFFFF'))
+      Summary        = New-LinearBrush 0 0 1 1 @(@(0.0,'#DCEDF9F5'), @(0.42,'#D4F7FAFD'), @(1.0,'#CCF0F4FA'))
+      BtnBg          = New-LinearBrush 0 0 0 1 @(@(0.0,'#B2FFFFFF'), @(1.0,'#88EDF2F8'))
+      BtnBgHover     = New-LinearBrush 0 0 0 1 @(@(0.0,'#ECFFFFFF'), @(1.0,'#C8F3F7FC'))
+      BtnActiveBg    = New-LinearBrush 0 0 0 1 @(@(0.0,'#24008974'), @(1.0,'#12008974'))
+      BtnRim         = New-LinearBrush 0 0 1 1 @(@(0.0,'#E0FFFFFF'), @(0.42,'#220F172A'), @(1.0,'#98FFFFFF'))
+      BtnRimHover    = New-LinearBrush 0 0 1 1 @(@(0.0,'#FFFFFFFF'), @(0.50,'#55008974'), @(1.0,'#D8FFFFFF'))
+    }
+  } else {
+    @{
+      Surface        = New-LinearBrush 0 0 0 1 @(@(0.0,'#EC14151A'), @(0.45,'#F2090A0D'), @(1.0,'#F6020203'))
+      GlassRim       = New-LinearBrush 0 0 1 1 @(@(0.0,'#C2FFFFFF'), @(0.14,'#42B0DEFF'), @(0.38,'#15FFFFFF'), @(0.66,'#11FFFFFF'), @(0.86,'#30CEB8FF'), @(1.0,'#74FFFFFF'))
+      GlassInnerEdge = New-LinearBrush 0 0 0 1 @(@(0.0,'#32FFFFFF'), @(0.14,'#00FFFFFF'), @(0.86,'#00FFFFFF'), @(1.0,'#16FFFFFF'))
+      Summary        = New-LinearBrush 0 0 1 1 @(@(0.0,'#DE11221F'), @(0.42,'#D80E1015'), @(1.0,'#DC090A0D'))
+      BtnBg          = New-LinearBrush 0 0 0 1 @(@(0.0,'#19FFFFFF'), @(1.0,'#0BFFFFFF'))
+      BtnBgHover     = New-LinearBrush 0 0 0 1 @(@(0.0,'#2EFFFFFF'), @(1.0,'#16FFFFFF'))
+      BtnActiveBg    = New-LinearBrush 0 0 0 1 @(@(0.0,'#2651DBBD'), @(1.0,'#1051DBBD'))
+      BtnRim         = New-LinearBrush 0 0 1 1 @(@(0.0,'#54FFFFFF'), @(0.40,'#12FFFFFF'), @(1.0,'#30FFFFFF'))
+      BtnRimHover    = New-LinearBrush 0 0 1 1 @(@(0.0,'#AAFFFFFF'), @(0.45,'#38FFFFFF'), @(1.0,'#6CFFFFFF'))
+    }
+  }
+
+  foreach ($name in $colors.Keys) {
+    [System.Windows.Media.Brush]$brush = New-Brush $colors[$name]
+    $brush.Freeze()
+    $ballWin.Resources[$name] = $brush
+    $hudWin.Resources[$name] = $brush
+  }
+  foreach ($name in $richBrushes.Keys) {
+    [System.Windows.Media.Brush]$rBrush = $richBrushes[$name]
+    $ballWin.Resources[$name] = $rBrush
+    $hudWin.Resources[$name] = $rBrush
+  }
   Update-ButtonsState
+  Update-SyncStatus
 }
 
 function Get-TaskbarTop {
-  $wa = [System.Windows.SystemParameters]::WorkArea
+  $bottom = [System.Windows.SystemParameters]::WorkArea.Bottom
   $screenH = [System.Windows.SystemParameters]::PrimaryScreenHeight
-  $tbHeight = $screenH - $wa.Bottom
-  if ($tbHeight -lt 32) { $tbHeight = 48 }
-  return ($wa.Bottom + [Math]::Round(($tbHeight - 44.0) / 2.0))
+  return [Math]::Min($screenH - $ballWin.Height, $bottom + [Math]::Round(($screenH - $bottom - $ballWin.Height) / 2))
 }
 
 function Apply-DockMode {
   $wa = [System.Windows.SystemParameters]::WorkArea
   $screenW = [System.Windows.SystemParameters]::PrimaryScreenWidth
+  $hudWin.MaxHeight = [Math]::Max(100.0, $wa.Height - 16)
+  $count = $script:visiblePools.Count
+  $divider = if ($count) { 'Visible' } else { 'Collapsed' }
+  $ctrlBall.TbDivider.Visibility = $divider
+  $ctrlBall.BallDivider.Visibility = $divider
+  $ctrlBall.FloatMeters.Visibility = $divider
+  $ctrlBall.FloatMeters.Rows = [Math]::Max(1.0, [Math]::Ceiling($count / 2))
+  foreach ($id in $pools.Keys) {
+    $visibility = if ($script:visiblePools -contains $id) { 'Visible' } else { 'Collapsed' }
+    $ctrlBall["MiniItem$id"].Visibility = $visibility
+    $ctrlBall["TbItem$id"].Visibility = $visibility
+    $ctrlHud["Card$id"].Visibility = $visibility
+  }
   if ($state.dockMode -eq 'taskbar') {
-    $ballWin.Width = 440
-    $ballWin.Height = 44
-    $ctrlBall.BallOuterGrid.Margin = New-Object System.Windows.Thickness(3, 2, 3, 2)
-    $ctrlBall.BallRoot.CornerRadius = New-Object System.Windows.CornerRadius(8)
-    $ctrlBall.BallRoot.BorderThickness = New-Object System.Windows.Thickness(1)
-    $ctrlBall.TaskbarLayoutGrid.Visibility = [System.Windows.Visibility]::Visible
-    $ctrlBall.FloatLayoutGrid.Visibility = [System.Windows.Visibility]::Collapsed
-
-    if ($state.taskbarLeft -lt 0 -or $state.taskbarLeft -gt ($screenW - $ballWin.Width - 10)) {
-      $state.taskbarLeft = 152
-    }
-    $ballWin.Left = [Math]::Max(4, [Math]::Min($state.taskbarLeft, $screenW - $ballWin.Width - 4))
+    $height = [System.Windows.SystemParameters]::PrimaryScreenHeight - $wa.Bottom
+    $ballWin.Height = if ($height -ge 26) { [Math]::Min(42.0, $height) } else { 42 }
+    $ballWin.Width = [Math]::Min($screenW - 8, [Math]::Ceiling((155 + 94 * $count) * $ballWin.Height / 42))
+    $ctrlBall.BallRoot.CornerRadius = [Windows.CornerRadius]::new(20)
+    $ctrlBall.BallInnerRim.CornerRadius = [Windows.CornerRadius]::new(18.75)
+    $ctrlBall.TaskbarLayoutGrid.Visibility = 'Visible'
+    $ctrlBall.FloatLayoutGrid.Visibility = 'Collapsed'
+    $ballWin.Left = [Math]::Max(4.0, [Math]::Min($state.taskbarLeft, $screenW - $ballWin.Width - 4))
     $ballWin.Top = Get-TaskbarTop
   } else {
-    $ballWin.Width = 220
-    $ballWin.Height = 78
-    $ctrlBall.BallOuterGrid.Margin = New-Object System.Windows.Thickness(5)
-    $ctrlBall.BallRoot.CornerRadius = New-Object System.Windows.CornerRadius(10)
-    $ctrlBall.BallRoot.BorderThickness = New-Object System.Windows.Thickness(1)
-    $ctrlBall.TaskbarLayoutGrid.Visibility = [System.Windows.Visibility]::Collapsed
-    $ctrlBall.FloatLayoutGrid.Visibility = [System.Windows.Visibility]::Visible
-
-    if ($state.left -lt 0 -or $state.top -lt 0 -or $state.left -gt ($wa.Right - 60) -or $state.top -gt ($wa.Bottom - 30)) {
-      $state.left = [Math]::Max(20, $wa.Right - $ballWin.Width - 24)
-      $state.top = [Math]::Max(20, $wa.Top + 72)
+    $ballWin.Width = 216
+    $ballWin.Height = if ($count) { 80 + 30 * [Math]::Ceiling($count / 2) } else { 68 }
+    $ctrlBall.BallRoot.CornerRadius = [Windows.CornerRadius]::new(22)
+    $ctrlBall.BallInnerRim.CornerRadius = [Windows.CornerRadius]::new(20.75)
+    $ctrlBall.TaskbarLayoutGrid.Visibility = 'Collapsed'
+    $ctrlBall.FloatLayoutGrid.Visibility = 'Visible'
+    if ($state.left -lt 0 -or $state.top -lt 0) {
+      $state.left = $wa.Right - $ballWin.Width - 24
+      $state.top = $wa.Top + 72
     }
-    $ballWin.Left = $state.left
-    $ballWin.Top = $state.top
+    $ballWin.Left = [Math]::Max($wa.Left + 4, [Math]::Min($state.left, $wa.Right - $ballWin.Width - 4))
+    $ballWin.Top = [Math]::Max($wa.Top + 4, [Math]::Min($state.top, $wa.Bottom - $ballWin.Height - 4))
   }
   Update-ButtonsState
-  try { $ballWin.UpdateLayout() } catch {}
-  if ($null -ne $script:lastSnapshot) {
-    Render-Snapshot $script:lastSnapshot
-  }
-  if ($hudWin.Visibility -eq [System.Windows.Visibility]::Visible) {
+  $hudWin.Content.InvalidateMeasure()
+  if ($hudWin.IsVisible) {
+    $hudWin.UpdateLayout()
     Update-HudPosition
   }
 }
+
 
 function Update-HudPosition {
   $wa = [System.Windows.SystemParameters]::WorkArea
@@ -1031,7 +593,7 @@ function Update-HudPosition {
 
   if ($state.dockMode -eq 'taskbar') {
     $targetLeft = [Math]::Max($wa.Left + 8, [Math]::Min($bLeft + 6, $wa.Right - $hW - 8))
-    $targetTop = [Math]::Max($wa.Top + 8, $wa.Bottom - $hH + 4)
+    $targetTop = [Math]::Max($wa.Top + 8, $bTop - $hH - 4)
   } else {
     # Horizontal alignment: if ball is on right half of screen, align right edges; otherwise align left edges
     if (($bLeft + ($bW / 2)) -gt ($wa.Left + ($wa.Width / 2))) {
@@ -1042,10 +604,13 @@ function Update-HudPosition {
     $targetLeft = [Math]::Max($wa.Left + 8, [Math]::Min($targetLeft, $wa.Right - $hW - 8))
 
     # Vertical alignment: place below ball unless near bottom edge
-    if (($bTop + $bH + $hH - 4) -le $wa.Bottom) {
-      $targetTop = $bTop + $bH - 6
+    if (($bTop + $bH + $hH + 4) -le $wa.Bottom) {
+      $targetTop = $bTop + $bH + 4
+    } elseif ($bTop - $hH - 4 -lt $wa.Top -and $wa.Width -gt ($bW + $hW + 24)) {
+      $targetLeft = if ($bLeft + $bW + $hW + 12 -le $wa.Right) { $bLeft + $bW + 4 } else { $bLeft - $hW - 4 }
+      $targetTop = [Math]::Max($wa.Top + 8, [Math]::Min($bTop, $wa.Bottom - $hH - 8))
     } else {
-      $targetTop = [Math]::Max($wa.Top + 8, $bTop - $hH + 6)
+      $targetTop = [Math]::Max($wa.Top + 8, $bTop - $hH - 4)
     }
   }
 
@@ -1054,6 +619,7 @@ function Update-HudPosition {
 }
 
 function Show-HudPanel {
+  Update-Countdowns
   Update-HudPosition
   if ($hudWin.Visibility -ne [System.Windows.Visibility]::Visible) {
     $hudWin.Show()
@@ -1065,96 +631,6 @@ function Hide-HudPanel {
   if ($hudWin.Visibility -eq [System.Windows.Visibility]::Visible) {
     $hudWin.Hide()
   }
-}
-
-# Helper to update a 12-cell Voxel Bar and Mini Track
-function Set-QuotaMeter(
-  [string]$key,
-  [double]$usedPct,
-  [double]$remPct,
-  [double]$costUsd,
-  [double]$budgetUsd,
-  [int]$turns,
-  [string]$resetsAt,
-  [string]$baseColorHex
-) {
-  $usedClamped = [Math]::Max(0.0, [Math]::Min(100.0, $usedPct))
-  $remClamped = [Math]::Max(0.0, [Math]::Min(100.0, $remPct))
-
-  $activeColor = $baseColorHex
-  if ($usedClamped -ge 85.0) {
-    $activeColor = "#D95C5C"
-  } elseif ($usedClamped -ge 65.0) {
-    $activeColor = "#D49B35"
-  }
-
-  $displayPct = if ($state.showRemaining) {
-    "$($UI.remPrefix)$([Math]::Round($remClamped))%"
-  } else {
-    "$($UI.usedPrefix)$([Math]::Round($usedClamped))%"
-  }
-
-  $ctrlHud["Pct$key"].Text = $displayPct
-  $ctrlHud["Pct$key"].Foreground = New-Brush $activeColor
-  $ctrlHud["Meta$key"].Text = if ($budgetUsd -gt 0.0) {
-    "${turns}$($UI.turnsUnit) / `$$("{0:N1}" -f $costUsd)/`$$("{0:N0}" -f $budgetUsd)"
-  } else {
-    "${turns}$($UI.turnsUnit) / `$$("{0:N1}" -f $costUsd)"
-  }
-  $ctrlHud["Reset$key"].Text = Format-ResetCountdown $resetsAt $turns
-
-  # Fill fraction: if showRemaining is true, show remaining energy cells; otherwise show used cells
-  $fillPct = if ($state.showRemaining) { $remClamped } else { $usedClamped }
-  $activeCells = [int][Math]::Round(($fillPct / 100.0) * 12.0)
-  if ($fillPct -gt 0 -and $activeCells -eq 0) { $activeCells = 1 }
-
-  $offHex = if ($state.theme -eq 'light') { "#E2E8F0" } else { "#222631" }
-  $offBrush = New-Brush $offHex
-  $onBrush = New-Brush $activeColor
-
-  $cells = $voxelBars[$key]
-  for ($i = 0; $i -lt 12; $i++) {
-    if ($i -lt $activeCells) {
-      $cells[$i].Background = $onBrush
-    } else {
-      $cells[$i].Background = $offBrush
-    }
-  }
-}
-
-function Set-MiniBallBar([string]$suffix, [double]$usedPct, [double]$remPct, [string]$baseHex) {
-  $usedClamped = [Math]::Max(0.0, [Math]::Min(100.0, $usedPct))
-  $remClamped = [Math]::Max(0.0, [Math]::Min(100.0, $remPct))
-  $fillPct = if ($state.showRemaining) { $remClamped } else { $usedClamped }
-
-  $colorHex = $baseHex
-  if ($usedClamped -ge 85.0) {
-    $colorHex = "#D95C5C"
-  } elseif ($usedClamped -ge 65.0) {
-    $colorHex = "#D49B35"
-  }
-  $colorBrush = New-Brush $colorHex
-  $pctStr = "$([int][Math]::Round($fillPct))%"
-
-  # Update Float Ball Mini Bar
-  $track = $ctrlBall["MiniTrack$suffix"]
-  $fill = $ctrlBall["MiniFill$suffix"]
-  $txt = $ctrlBall["MiniText$suffix"]
-  $maxW = $track.ActualWidth
-  if ($maxW -le 10) { $maxW = 54 }
-  $fill.Width = [Math]::Max(0.0, ($fillPct / 100.0) * $maxW)
-  $fill.Background = $colorBrush
-  $txt.Text = $pctStr
-
-  # Update Taskbar Strip Mini Bar
-  $tbTrack = $ctrlBall["TbTrack$suffix"]
-  $tbFill = $ctrlBall["TbFill$suffix"]
-  $tbTxt = $ctrlBall["TbText$suffix"]
-  $tbMaxW = $tbTrack.ActualWidth
-  if ($tbMaxW -le 10) { $tbMaxW = 76 }
-  $tbFill.Width = [Math]::Max(0.0, ($fillPct / 100.0) * $tbMaxW)
-  $tbFill.Background = $colorBrush
-  $tbTxt.Text = $pctStr
 }
 
 function Set-SevenDayResetMeta([string]$key, [string]$baseTitle, $sevenDayObj) {
@@ -1182,158 +658,155 @@ function Set-SevenDayResetMeta([string]$key, [string]$baseTitle, $sevenDayObj) {
   }
 }
 
+$script:syncState = 'syncing'
 $script:lastSnapshot = $null
+$script:lastSync = ''
+$script:quotaSignal = 'AccentO'
+
+function Update-SyncStatus {
+  $color = $script:quotaSignal
+  $caption = '今日'
+  $status = "已同步  $script:lastSync"
+  if ($script:syncState -ne 'online') {
+    $color = 'Warning'
+    $caption = $UI.($script:syncState)
+    $status = $caption
+    if ($script:lastSync) { $status += "  ·  上次同步 $script:lastSync" }
+  }
+  $brush = $ballWin.Resources[$color]
+  $ctrlHud.SyncText.Text = $status
+  $ctrlHud.SyncText.Foreground = if ($script:syncState -eq 'online') { $ballWin.Resources['AccentO'] } else { $brush }
+  $ctrlBall.BallLabel.Text = $caption
+  $ctrlBall.TbStatusDot.Fill = $brush
+  $ctrlBall.StatusDot.Fill = $brush
+  $ctrlBall.BallRoot.ToolTip = $status
+  $ctrlBall.TbTodayTurns.Text = if ($script:syncState -eq 'online') { $script:todayMeta } else { $caption }
+}
+
+function Update-Countdowns {
+  foreach ($id in $script:visiblePools) {
+    foreach ($period in '5H','7D') {
+      $control = $ctrlHud["Reset$id$period"]
+      $window = $control.Tag
+      if ($null -ne $window) {
+        $control.Text = Format-ResetCountdown $window.resetsAt $window.turns
+      }
+    }
+  }
+}
 
 function Render-Snapshot($snap) {
   if ($null -eq $snap) { return }
-  $script:lastSnapshot = $snap
+  $selection = $snap.settings.visibleSubscriptions
+  $active = @($pools.Keys | Where-Object { $null -eq $selection -or $selection -contains $pools[$_] })
+  if (($active -join ',') -ne ($script:visiblePools -join ',')) {
+    $script:visiblePools = $active
+    Apply-DockMode
+  }
 
-  $nowStr = (Get-Date).ToString("HH:mm:ss")
-  $ctrlHud.SyncText.Text = "LIVE $nowStr"
-  $ctrlHud.SyncText.Foreground = New-Brush "#4E9F6E"
-
-  # 1. Today Stats
   $ts = $snap.todayStats
-  if ($null -ne $ts) {
-    $todayCost = [double]$ts.combined.costUsd
-    $todayTurns = [int]$ts.combined.turns
-    $todayTokens = [double]$ts.combined.totalTokens
-    $todaySaved = [double]$ts.combined.cacheSavingsUsd
+  $cost = ('${0:N2}' -f [double]$ts.combined.costUsd)
+  $script:todayMeta = "$($ts.combined.turns)轮 · $(Format-Tokens $ts.combined.totalTokens) Tok"
+  $ctrlBall.BallTodayCost.Text = $cost
+  $ctrlBall.TbTodayCost.Text = $cost
+  $mode = if (-not $active.Count) { '' } elseif ($state.showRemaining) { '剩余' } else { '已用' }
+  $ctrlBall.TbMode.Text = $mode
+  $ctrlBall.BallTodayTurns.Text = if ($mode) { "$script:todayMeta · $mode" } else { $script:todayMeta }
+  $ctrlHud.HudTodayCost.Text = $cost
+  $ctrlHud.HudTodayMeta.Text = $script:todayMeta
+  $ctrlHud.HudTodaySaved.Text = ('缓存省 ${0:N2}' -f [double]$ts.combined.cacheSavingsUsd)
+  $ctrlHud.ValTodayClaude.Text = ('${0:N2}' -f [double]$ts.claude.costUsd)
+  $ctrlHud.ValTodayGpt.Text = ('${0:N2}' -f [double]$ts.gpt.costUsd)
+  $ctrlHud.ValTodayAgy.Text = ('${0:N2}' -f [double]$ts.antigravity.costUsd)
 
-    $costFormatted = ("`${0:N2}" -f $todayCost)
-    $tokFormatted = Format-Tokens $todayTokens
-
-    $ctrlBall.BallTodayCost.Text = $costFormatted
-    $ctrlBall.BallTodayTurns.Text = "${todayTurns}$($UI.turnsUnit) / $tokFormatted"
-
-    $ctrlBall.TbTodayCost.Text = $costFormatted
-    $ctrlBall.TbTodayTurns.Text = "${todayTurns}$($UI.turnsUnit)"
-    $ctrlBall.TbTodayTokens.Text = $tokFormatted
-
-    $ctrlHud.HudTodayCost.Text = $costFormatted
-    $ctrlHud.HudTodayMeta.Text = "${todayTurns} $($UI.turnsUnit) / $tokFormatted Tok"
-    $ctrlHud.HudTodaySaved.Text = "$($UI.savedPrefix)$("{0:N2}" -f $todaySaved)"
-
-    $cCost = [double]$ts.claude.costUsd
-    $cTurns = [int]$ts.claude.turns
-    $ctrlHud.ValTodayClaude.Text = ("`${0:N1}" -f $cCost)
-
-    $aCost = [double]$ts.antigravity.costUsd
-    $aTurns = [int]$ts.antigravity.turns
-    $ctrlHud.ValTodayAgy.Text = ("`${0:N1}" -f $aCost)
-
-    $oCost = if ($null -ne $ts.gpt) { [double]$ts.gpt.costUsd } else { 0.0 }
-    $ctrlHud.ValTodayGpt.Text = ("`${0:N1}" -f $oCost)
-  }
-
-  # 2. Claude Quota
-  $qc = $snap.quotaStatus.claude
-  $c5Used = 0.0
-  if ($null -ne $qc) {
-    $c5Used = [double]$qc.fiveHour.usedPercentage
-    $c5Rem = [double]$qc.fiveHour.remainingPercentage
-    $c7Used = [double]$qc.sevenDay.usedPercentage
-    $c7Rem = [double]$qc.sevenDay.remainingPercentage
-
-    $planShort = ($qc.planName -split ' ')[0..1] -join ' '
-    $ctrlHud.ClaudeRoiText.Text = "$planShort | $($UI.roiPrefix)$([int]$qc.thirtyDay.roiPercentage)%"
-
-    Set-QuotaMeter 'C5H' $c5Used $c5Rem ([double]$qc.fiveHour.costUsd) ([double]$qc.fiveHourBudgetUsd) ([int]$qc.fiveHour.turns) ([string]$qc.fiveHour.resetsAt) "#D97757"
-    Set-QuotaMeter 'C7D' $c7Used $c7Rem ([double]$qc.sevenDay.costUsd) ([double]$qc.sevenDayBudgetUsd) ([int]$qc.sevenDay.turns) ([string]$qc.sevenDay.resetsAt) "#D97757"
-    Set-SevenDayResetMeta 'C7D' $UI.c7d $qc.sevenDay
-    Set-MiniBallBar 'C' $c5Used $c5Rem "#D97757"
-  }
-
-  # 2.5 OpenAI Codex / GPT Quota
-  $qo = $snap.quotaStatus.gpt
-  $o5Used = 0.0
-  $oBarUsed = 0.0
-  if ($null -ne $qo) {
-    $o5Used = [double]$qo.fiveHour.usedPercentage
-    $o5Rem = [double]$qo.fiveHour.remainingPercentage
-    $o7Used = [double]$qo.sevenDay.usedPercentage
-    $o7Rem = [double]$qo.sevenDay.remainingPercentage
-    $oHas5h = ($null -eq $qo.fiveHour.supported) -or ([bool]$qo.fiveHour.supported)
-
-    $oPlanShort = if ($null -ne $qo.shortPlanName -and -not [string]::IsNullOrWhiteSpace([string]$qo.shortPlanName)) {
-      [string]$qo.shortPlanName
-    } else {
-      ([string]$qo.planName -replace '^ChatGPT\s+', '' -replace '\s*\([^)]*\)\s*', '').Trim()
+  $quota = $snap.quotaStatus
+  $groups = @{ C=$quota.claude; O=$quota.gpt; G=$quota.antigravity; TP=$quota.antigravity.thirdParty }
+  $maxUsed = 0.0
+  foreach ($id in $script:visiblePools) {
+    $pool = $groups[$id]
+    $plan = if ($pool.shortPlanName) { $pool.shortPlanName } else { $pool.planName }
+    if ($id -eq 'TP') { $plan = 'Antigravity · 第三方' }
+    if ($id -eq 'G') { $plan = 'Antigravity' }
+    if ($null -ne $pool.thirtyDay.roiPercentage) {
+      $plan += "  ·  ROI $([int]$pool.thirtyDay.roiPercentage)%"
     }
-    if ([string]::IsNullOrWhiteSpace($oPlanShort)) { $oPlanShort = "GPT" }
-    $ctrlHud.GptRoiText.Text = "$oPlanShort | $($UI.roiPrefix)$([int]$qo.thirtyDay.roiPercentage)%"
-
-    if ($oHas5h) {
-      Set-QuotaMeter 'O5H' $o5Used $o5Rem ([double]$qo.fiveHour.costUsd) ([double]$qo.fiveHourBudgetUsd) ([int]$qo.fiveHour.turns) ([string]$qo.fiveHour.resetsAt) "#10B981"
-      Set-MiniBallBar 'O' $o5Used $o5Rem "#10B981"
-      $oBarUsed = $o5Used
-    } else {
-      $ctrlHud.PctO5H.Text = $UI.no5hLimit
-      $ctrlHud.PctO5H.Foreground = New-Brush "#10B981"
-      $o5Turns = [int]$qo.fiveHour.turns
-      $o5Cost = [double]$qo.fiveHour.costUsd
-      $ctrlHud.MetaO5H.Text = "${o5Turns}$($UI.turnsUnit) / `$$("{0:N1}" -f $o5Cost)"
-      $ctrlHud.ResetO5H.Text = $UI.weeklyOnlyTag
-      $offHexO = if ($state.theme -eq 'light') { "#E2E8F0" } else { "#222631" }
-      $offBrushO = New-Brush $offHexO
-      $cellsO = $voxelBars['O5H']
-      for ($i = 0; $i -lt 12; $i++) { $cellsO[$i].Background = $offBrushO }
-      # No 5H cap: display 7D remaining % on taskbar strip & floating ball mini bar
-      Set-MiniBallBar 'O' $o7Used $o7Rem "#10B981"
-      $oBarUsed = $o7Used
+    $source = if ($id -eq 'TP') { $quota.antigravity } else { $pool }
+    $expired = $source.syncDiagnostic.status -eq 'auth_expired'
+    if ($expired) { $plan = "登录过期 · $plan" }
+    $ctrlHud["Plan$id"].Text = $plan
+    foreach ($view in 'Mini','Tb') {
+      $ctrlBall["${view}Label$id"].Text = if ($expired) { "$($poolNames[$id])*" } else { $poolNames[$id] }
     }
-    Set-QuotaMeter 'O7D' $o7Used $o7Rem ([double]$qo.sevenDay.costUsd) ([double]$qo.sevenDayBudgetUsd) ([int]$qo.sevenDay.turns) ([string]$qo.sevenDay.resetsAt) "#10B981"
-    Set-SevenDayResetMeta 'O7D' $UI.o7d $qo.sevenDay
-  }
-
-  # 3. Antigravity Quota (Gemini + 3P)
-  $qa = $snap.quotaStatus.antigravity
-  $g5Used = 0.0
-  $tp5Used = 0.0
-  if ($null -ne $qa) {
-    $g5Used = [double]$qa.fiveHour.usedPercentage
-    $g5Rem = if ($null -ne $qa.fiveHour.nativeRemainingPct) { [double]$qa.fiveHour.nativeRemainingPct } else { [double]$qa.fiveHour.remainingPercentage }
-    $g7Used = [double]$qa.sevenDay.usedPercentage
-    $g7Rem = if ($null -ne $qa.sevenDay.nativeRemainingPct) { [double]$qa.sevenDay.nativeRemainingPct } else { [double]$qa.sevenDay.remainingPercentage }
-
-    $ctrlHud.AgyRoiText.Text = "$($UI.roiPrefix)$([int]$qa.thirtyDay.roiPercentage)% ($("{0:N1}" -f [double]$qa.thirtyDay.roiMultiplier)x)"
-
-    Set-QuotaMeter 'G5H' $g5Used $g5Rem ([double]$qa.fiveHour.costUsd) ([double]$qa.fiveHourBudgetUsd) ([int]$qa.fiveHour.turns) ([string]$qa.fiveHour.resetsAt) "#5E97F6"
-    Set-QuotaMeter 'G7D' $g7Used $g7Rem ([double]$qa.sevenDay.costUsd) ([double]$qa.sevenDayBudgetUsd) ([int]$qa.sevenDay.turns) ([string]$qa.sevenDay.resetsAt) "#5E97F6"
-    Set-SevenDayResetMeta 'G7D' $UI.g7d $qa.sevenDay
-    Set-MiniBallBar 'G' $g5Used $g5Rem "#5E97F6"
-
-    if ($null -ne $qa.thirdParty) {
-      $tp = $qa.thirdParty
-      $tp5Used = [double]$tp.fiveHour.usedPercentage
-      $tp5Rem = if ($null -ne $tp.fiveHour.nativeRemainingPct) { [double]$tp.fiveHour.nativeRemainingPct } else { [double]$tp.fiveHour.remainingPercentage }
-      $tp7Used = [double]$tp.sevenDay.usedPercentage
-      $tp7Rem = if ($null -ne $tp.sevenDay.nativeRemainingPct) { [double]$tp.sevenDay.nativeRemainingPct } else { [double]$tp.sevenDay.remainingPercentage }
-
-      Set-QuotaMeter 'TP5H' $tp5Used $tp5Rem ([double]$tp.fiveHour.costUsd) ([double]$tp.fiveHourBudgetUsd) ([int]$tp.fiveHour.turns) ([string]$tp.fiveHour.resetsAt) "#8B95C9"
-      Set-QuotaMeter 'TP7D' $tp7Used $tp7Rem ([double]$tp.sevenDay.costUsd) ([double]$tp.sevenDayBudgetUsd) ([int]$tp.sevenDay.turns) ([string]$tp.sevenDay.resetsAt) "#8B95C9"
-      Set-SevenDayResetMeta 'TP7D' $UI.tp7d $tp.sevenDay
-      Set-MiniBallBar 'TP' $tp5Used $tp5Rem "#8B95C9"
+    $weekly = $null -ne $pool.fiveHour.supported -and -not $pool.fiveHour.supported
+    foreach ($period in '5H','7D') {
+      $key = "$id$period"
+      $property = if ($period -eq '5H') { 'fiveHour' } else { 'sevenDay' }
+      $window = $pool.$property
+      $budget = $pool.("${property}BudgetUsd")
+      $unlimited = $weekly -and $period -eq '5H'
+      $available = -not $unlimited -and ($null -ne $window.remainingPercentage -or $null -ne $window.nativeRemainingPct -or $null -ne $window.usedPercentage)
+      $color = "Accent$id"
+      $fill = 0.0
+      $pctText = '—'
+      $ctrlHud["Title$key"].Text = $period
+      $ctrlHud["Box$key"].ToolTip = '右键同步重置时间'
+      if ($period -eq '7D') { Set-SevenDayResetMeta $key $period $window }
+      $ctrlHud["Reset$key"].Tag = $null
+      $ctrlHud["Reset$key"].Text = ''
+      $ctrlHud["Meta$key"].Text = ''
+      if ($window) {
+        $meta = '{0}轮 · ${1:N1}' -f $window.turns, $window.costUsd
+        if ($budget -gt 0) { $meta += ('/${0:N0}' -f $budget) }
+        $ctrlHud["Meta$key"].Text = $meta
+        $ctrlHud["Meta$key"].ToolTip = $meta
+      }
+      if ($unlimited) {
+        $pctText = $UI.no5hLimit
+        $ctrlHud["Reset$key"].Text = $UI.weeklyOnlyTag
+      } elseif ($available) {
+        $rem = if ($null -ne $window.nativeRemainingPct) { [double]$window.nativeRemainingPct }
+               elseif ($null -ne $window.remainingPercentage) { [double]$window.remainingPercentage }
+               else { 100.0 - [double]$window.usedPercentage }
+        $rem = [Math]::Max(0.0, [Math]::Min(100.0, $rem))
+        $used = 100.0 - $rem
+        $maxUsed = [Math]::Max($maxUsed, $used)
+        if ($used -ge 85) { $color = 'Error' } elseif ($used -ge 65) { $color = 'Warning' }
+        $fill = if ($state.showRemaining) { $rem } else { $used }
+        $prefix = if ($state.showRemaining) { $UI.remPrefix } else { $UI.usedPrefix }
+        $digits = if ($key -eq 'O7D') { 'F1' } else { 'F0' }
+        $pctText = "$prefix$($fill.ToString($digits))%"
+        $ctrlHud["Reset$key"].Tag = $window
+      }
+      $brush = $ballWin.Resources[$color]
+      $ctrlHud["Pct$key"].Text = $pctText
+      $ctrlHud["Pct$key"].Foreground = $brush
+      $ctrlHud["Fill$key"].Background = $brush
+      $ctrlHud["Fill$key"].Width = 176 * $fill / 100
+      if (($period -eq '7D') -eq $weekly) {
+        foreach ($view in 'Mini','Tb') {
+          $hint = if ($expired) { ' · 登录过期，配额可能过时' } else { '' }
+          $ctrlBall["${view}Item$id"].ToolTip = "$($poolNames[$id]) · $period  $pctText$hint"
+          $ctrlBall["${view}Fill$id"].Background = $brush
+          $ctrlBall["${view}Fill$id"].Width = 82 * $fill / 100
+          $ctrlBall["${view}Text$id"].Text = if ($available) { "$($fill.ToString($digits))%" } else { '—' }
+        }
+      }
     }
   }
-
-  # Status Dot color by max active quota usage
-  $maxUsed = [Math]::Max([Math]::Max($c5Used, $oBarUsed), [Math]::Max($g5Used, $tp5Used))
-  $dotBrush = if ($maxUsed -ge 85.0) {
-    New-Brush "#D95C5C"
-  } elseif ($maxUsed -ge 65.0) {
-    New-Brush "#D49B35"
-  } else {
-    New-Brush "#4E9F6E"
-  }
-  $ctrlBall.StatusDot.Fill = $dotBrush
-  $ctrlBall.TbStatusDot.Fill = $dotBrush
+  $script:quotaSignal = if ($maxUsed -ge 85) { 'Error' } elseif ($maxUsed -ge 65) { 'Warning' } else { 'AccentO' }
+  $script:lastSnapshot = $snap
+  Update-Countdowns
+  Update-SyncStatus
 }
+
 
 # Async HTTP Client & Auto-Start Server Logic
 $httpClient = New-Object System.Net.Http.HttpClient
 $httpClient.Timeout = [TimeSpan]::FromSeconds(20)
-$apiUrl = "http://127.0.0.1:$Port/api/snapshot?days=today"
+$monitorUrl = "http://127.0.0.1:$Port/api/monitor?days=today"
+$snapshotUrl = "http://127.0.0.1:$Port/api/snapshot?days=today"
+$script:apiUrl = $monitorUrl
+$script:lastCountdown = [DateTime]::MinValue
 $webUrl = "http://127.0.0.1:$Port"
 
 $script:pendingTask = $null
@@ -1345,7 +818,7 @@ $script:nextPollDelaySec = 15.0
 
 function Invoke-QuotaResetAction([string]$poolKey, [string]$actionOrMode = 'sync') {
   if ($null -ne $script:pendingResetTask -and -not $script:pendingResetTask.IsCompleted) { return }
-  $ctrlHud.SyncText.Text = "SYNCING LIVE..."
+  $ctrlHud.SyncText.Text = $UI.syncing
   $endpoint = "http://127.0.0.1:$Port/api/quota-sync"
   $bodyObj = @{ pool = $poolKey }
   $jsonBody = $bodyObj | ConvertTo-Json -Compress
@@ -1357,8 +830,8 @@ function Start-BackendServerIfNeeded {
   param([switch]$ForceCheck)
   $sinceLast = ([DateTime]::Now - $script:lastServerStartAttempt).TotalSeconds
   if (-not $ForceCheck -and $sinceLast -lt 20.0) { return }
-  if (Test-BackendHealth $Port 1200) { return }
   $script:lastServerStartAttempt = [DateTime]::Now
+  if (Test-BackendHealth $Port 300) { return }
   if (Test-Path $serverScript) {
     try {
       Start-Process -FilePath $script:nodeExe -ArgumentList "`"$serverScript`"" -WorkingDirectory $rootDir -WindowStyle Hidden | Out-Null
@@ -1367,12 +840,12 @@ function Start-BackendServerIfNeeded {
 }
 
 function Request-SnapshotNow {
-  if ($null -ne $script:pendingTask -and -not $script:pendingTask.IsCompleted) {
+  if ($null -ne $script:pendingTask) {
     return
   }
-  $ctrlHud.SyncText.Text = $UI.syncing
+  if (-not $script:lastSnapshot) { Update-SyncStatus }
   $script:lastFetchTime = [DateTime]::Now
-  $script:pendingTask = $httpClient.GetStringAsync($apiUrl)
+  $script:pendingTask = $httpClient.GetAsync($script:apiUrl)
 }
 
 # Dragging & Click vs Hover Logic on Ball / Taskbar Window (Pure WPF DIPs)
@@ -1382,6 +855,23 @@ $script:dragStartDip = New-Object System.Windows.Point(0, 0)
 $script:didMoveDuringDrag = $false
 $script:hoverStartMs = 0
 $script:leaveStartMs = 0
+
+function Set-DragDock([string]$mode, [double]$x, [double]$y) {
+  $state.dockMode = $mode
+  Apply-DockMode
+  $script:dragStartLocal = [Windows.Point]::new($ballWin.Width / 2, $ballWin.Height / 2)
+  if ($mode -eq 'float') {
+    $state.left = [Math]::Max(0.0, $x - $script:dragStartLocal.X)
+    $state.top = [Math]::Max(0.0, $y - $script:dragStartLocal.Y)
+  } else {
+    $state.taskbarLeft = [Math]::Max(0.0, $x - $script:dragStartLocal.X)
+  }
+  Apply-DockMode
+  Update-ContextMenuLabels
+}
+
+$ctrlBall.BallRoot.Add_LostMouseCapture({ $script:isDragging = $false })
+$hudWin.Add_SizeChanged({ if ($hudWin.IsVisible) { Update-HudPosition } })
 
 $ctrlBall.BallRoot.Add_MouseLeftButtonDown({
   param($sender, $e)
@@ -1413,11 +903,7 @@ $ctrlBall.BallRoot.Add_MouseMove({
   if ($state.dockMode -eq 'taskbar') {
     # If pulled well above the taskbar (>38px above WorkArea.Bottom), auto-undock to Floating Ball mode
     if ($currDipY -lt ($wa.Bottom - 38)) {
-      $state.dockMode = 'float'
-      $state.left = [Math]::Max($wa.Left + 8, [Math]::Min($currDipX - 107, $wa.Right - 222))
-      $state.top = [Math]::Max($wa.Top + 8, [Math]::Min($currDipY - 35, $wa.Bottom - 74))
-      Apply-DockMode
-      $script:dragStartLocal = New-Object System.Windows.Point(107, 35)
+      Set-DragDock 'float' $currDipX $currDipY
       return
     }
 
@@ -1433,10 +919,7 @@ $ctrlBall.BallRoot.Add_MouseMove({
   } else {
     # In Float mode: if dragged down into the bottom taskbar strip, auto-dock into Taskbar Bar mode
     if ($currDipY -ge ($wa.Bottom - 10)) {
-      $state.dockMode = 'taskbar'
-      $state.taskbarLeft = [Math]::Max(4, [Math]::Min($currDipX - 203, $screenW - 410))
-      Apply-DockMode
-      $script:dragStartLocal = New-Object System.Windows.Point(203, 22)
+      Set-DragDock 'taskbar' $currDipX $currDipY
       return
     }
 
@@ -1449,6 +932,8 @@ $ctrlBall.BallRoot.Add_MouseMove({
     if ([Math]::Abs($newTop - $wa.Top) -lt 14) { $newTop = $wa.Top + 4 }
     if ([Math]::Abs(($newTop + $ballWin.Height) - $wa.Bottom) -lt 14) { $newTop = $wa.Bottom - $ballWin.Height - 4 }
 
+    $newLeft = [Math]::Max($wa.Left + 4, [Math]::Min($newLeft, $wa.Right - $ballWin.Width - 4))
+    $newTop = [Math]::Max($wa.Top + 4, [Math]::Min($newTop, $wa.Bottom - $ballWin.Height - 4))
     $ballWin.Left = $newLeft
     $ballWin.Top = $newTop
     $state.left = $newLeft
@@ -1493,18 +978,23 @@ $ctrlBall.BallRoot.Add_MouseLeftButtonUp({
 $ctrlHud.HudHeaderBar.Add_MouseLeftButtonDown({
   param($sender, $e)
   if ($e.ClickCount -eq 1) {
+    $oldLeft = $hudWin.Left
+    $oldTop = $hudWin.Top
     $hudWin.DragMove()
+    $dx = $hudWin.Left - $oldLeft
+    $dy = $hudWin.Top - $oldTop
     if ($state.dockMode -eq 'taskbar') {
       $screenW = [System.Windows.SystemParameters]::PrimaryScreenWidth
-      $ballWin.Left = [Math]::Max(4, [Math]::Min($hudWin.Left, $screenW - $ballWin.Width - 4))
+      $ballWin.Left = [Math]::Max(4, [Math]::Min($ballWin.Left + $dx, $screenW - $ballWin.Width - 4))
       $ballWin.Top = Get-TaskbarTop
       $state.taskbarLeft = $ballWin.Left
     } else {
-      $ballWin.Left = [Math]::Max(8, $hudWin.Left)
-      $ballWin.Top = [Math]::Max(8, $hudWin.Top - $ballWin.Height + 6)
+      $ballWin.Left = [Math]::Max(8, $ballWin.Left + $dx)
+      $ballWin.Top = [Math]::Max(8, $ballWin.Top + $dy)
       $state.left = $ballWin.Left
       $state.top = $ballWin.Top
     }
+    Apply-DockMode
     Save-WidgetState
   }
 })
@@ -1739,14 +1229,14 @@ $hudWin.Add_SourceInitialized({
 # Main UI Tick Timer (150ms interval for smooth hover detection + z-order above taskbar + async HTTP check + 15s polling)
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(150)
+$script:lastZOrderCheck = [DateTime]::MinValue
 
 $timer.Add_Tick({
   # 0. Keep Taskbar Bar / Floating Ball above Windows 11 Taskbar (Shell_TrayWnd) without stealing focus
-  if ($script:ballHwnd -ne [IntPtr]::Zero) {
+  if ($state.dockMode -eq 'taskbar' -and ([DateTime]::Now - $script:lastZOrderCheck).TotalSeconds -ge 1) {
+    $script:lastZOrderCheck = [DateTime]::Now
     [Win32WindowHelper]::KeepOnTop($script:ballHwnd)
-  }
-  if ($hudWin.Visibility -eq [System.Windows.Visibility]::Visible -and $script:hudHwnd -ne [IntPtr]::Zero) {
-    [Win32WindowHelper]::KeepOnTop($script:hudHwnd)
+    if ($hudWin.IsVisible) { [Win32WindowHelper]::KeepOnTop($script:hudHwnd) }
   }
 
   # 1. Check single-instance wake signal
@@ -1788,40 +1278,57 @@ $timer.Add_Tick({
   if ($null -ne $script:pendingResetTask -and $script:pendingResetTask.IsCompleted) {
     $rt = $script:pendingResetTask
     $script:pendingResetTask = $null
-    if ($rt.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+    if ($rt.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion -and $rt.Result.IsSuccessStatusCode) {
       Request-SnapshotNow
     } else {
-      $ctrlHud.SyncText.Text = "RESET ERR"
-      $ctrlHud.SyncText.Foreground = New-Brush "#D95C5C"
+      $ctrlHud.SyncText.Text = '配额同步失败'
+      $ctrlHud.SyncText.Foreground = $hudWin.Resources['Error']
     }
+    if ($rt.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) { $rt.Result.Dispose() }
   }
 
   if ($null -ne $script:pendingTask -and $script:pendingTask.IsCompleted) {
     $task = $script:pendingTask
     $script:pendingTask = $null
-    if ($task.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
-      try {
-        $jsonStr = $task.Result
-        $snapObj = $jsonStr | ConvertFrom-Json
+    $response = $null
+    try {
+      $response = $task.GetAwaiter().GetResult()
+      if ($script:apiUrl -eq $monitorUrl -and ([int]$response.StatusCode -in 404,405 -or $response.Content.Headers.ContentType.MediaType -eq 'text/html')) {
+        $script:apiUrl = $snapshotUrl
+        Request-SnapshotNow
+      } else {
+        $response.EnsureSuccessStatusCode() | Out-Null
+        $snapObj = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+        if ($null -eq $snapObj.todayStats.combined) { throw 'Missing todayStats' }
+        $stamp = if ($snapObj.generatedAt) { [DateTimeOffset]::Parse($snapObj.generatedAt).ToLocalTime() } else { [DateTimeOffset]::Now }
+        Render-Snapshot $snapObj
+        $script:lastSync = $stamp.ToString('HH:mm:ss')
+        $script:syncState = 'online'
+        Update-SyncStatus
         $script:consecutiveFailures = 0
         $script:nextPollDelaySec = 15.0
-        Render-Snapshot $snapObj
-      } catch {
-        $ctrlHud.SyncText.Text = "PARSE ERR"
-        $ctrlHud.SyncText.Foreground = New-Brush "#F59E0B"
       }
-    } else {
-      $script:consecutiveFailures += 1
-      $ctrlHud.SyncText.Text = $UI.offline
-      $ctrlHud.SyncText.Foreground = New-Brush "#F59E0B"
-      $ctrlBall.StatusDot.Fill = New-Brush "#F59E0B"
-      $ctrlBall.TbStatusDot.Fill = New-Brush "#F59E0B"
-      Start-BackendServerIfNeeded
-      $script:nextPollDelaySec = 3.0
+    } catch {
+      $script:consecutiveFailures++
+      $script:syncState = if ($response) { 'invalid' } else { 'offline' }
+      Update-SyncStatus
+      $script:lastFetchTime = [DateTime]::Now
+      $script:nextPollDelaySec = [Math]::Min(30.0, 3 * [Math]::Pow(2, [Math]::Min(4, $script:consecutiveFailures - 1)))
+      $script:apiUrl = $monitorUrl
+      if (-not $response) { Start-BackendServerIfNeeded }
+    } finally {
+      if ($response) { $response.Dispose() }
     }
   }
 
-  # 4. Trigger periodic poll (15s normal, 3s fast reconnect on failure)
+  # Update time labels locally, without re-fetching usage or repainting all meters.
+  if ($hudWin.IsVisible -and ([DateTime]::Now - $script:lastCountdown).TotalSeconds -ge 5) {
+    Update-Countdowns
+    $script:lastCountdown = [DateTime]::Now
+  }
+
+
+  # 4. Poll normally every 15s and retry after 3-30s on failure.
   $elapsedSec = ([DateTime]::Now - $script:lastFetchTime).TotalSeconds
   if ($null -eq $script:pendingTask -and $elapsedSec -ge $script:nextPollDelaySec) {
     Request-SnapshotNow
@@ -1832,9 +1339,9 @@ $timer.Add_Tick({
 Apply-Theme
 Apply-DockMode
 Update-ContextMenuLabels
-Save-WidgetState
+if (-not (Test-Path $stateFile)) { Save-WidgetState }
 $ballWin.Show()
-$ballWin.Activate() | Out-Null
+
 if ($state.pinned) {
   Show-HudPanel
 }

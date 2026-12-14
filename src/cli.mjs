@@ -73,12 +73,16 @@ if (snap.todayStats) {
   console.log(
     `  ├─ 今日 Claude    : $${ts.claude.costUsd.toFixed(2)} | ${ts.claude.turns} 轮 (${ts.claude.sessions} 会话) | ${fmtTok(ts.claude.totalTokens)} tokens${cTps}`
   );
+  const extraSubSuffix =
+    ts.antigravity.geminiExtraSubTurns > 0
+      ? ` · 额外订阅 ${ts.antigravity.geminiExtraSubTurns}轮 ($${ts.antigravity.geminiExtraSubCostUsd.toFixed(2)})`
+      : '';
   const extSuffix =
     ts.antigravity.externalApiTurns > 0
       ? ` · Vertex/API ${ts.antigravity.externalApiTurns}轮 ($${ts.antigravity.externalApiCostUsd.toFixed(2)})`
       : '';
   console.log(
-    `  └─ 今日 Antigravity: $${ts.antigravity.costUsd.toFixed(2)} | ${ts.antigravity.turns} 轮 (${ts.antigravity.sessions} 会话) | Gemini ${ts.antigravity.geminiTurns}轮 ($${ts.antigravity.geminiCostUsd.toFixed(2)}) · 第三方 ${ts.antigravity.thirdPartyTurns}轮 ($${ts.antigravity.thirdPartyCostUsd.toFixed(2)})${extSuffix}${aTps}\n`
+    `  └─ 今日 Antigravity: $${ts.antigravity.costUsd.toFixed(2)} | ${ts.antigravity.turns} 轮 (${ts.antigravity.sessions} 会话) | Gemini ${ts.antigravity.geminiTurns}轮 ($${ts.antigravity.geminiCostUsd.toFixed(2)}) · 第三方 ${ts.antigravity.thirdPartyTurns}轮 ($${ts.antigravity.thirdPartyCostUsd.toFixed(2)})${extraSubSuffix}${extSuffix}${aTps}\n`
   );
 }
 
@@ -130,6 +134,12 @@ for (const key of ['claude', 'gpt', 'antigravity']) {
       `  ├─ [Vertex AI / API 已排除出订阅配额] : 7天 ${ext.sevenDay.turns} 轮 ($${ext.sevenDay.costUsd.toFixed(2)}) | 30天 ${ext.thirtyDay.turns} 轮 ($${ext.thirtyDay.costUsd.toFixed(2)})`
     );
   }
+  if (q.geminiExtraSub?.thirtyDay?.turns > 0) {
+    const es = q.geminiExtraSub;
+    console.log(
+      `  ├─ [Gemini 额外订阅 (OMP CLI) 已隔离出 AGY 配额] : 7天 ${es.sevenDay.turns} 轮 ($${es.sevenDay.costUsd.toFixed(2)}) | 30天 ${es.thirtyDay.turns} 轮 ($${es.thirtyDay.costUsd.toFixed(2)})`
+    );
+  }
   console.log(
     `  └─ 30天订阅回本率: ${q.thirtyDay.roiPercentage}% (${q.thirtyDay.roiMultiplier}x) — 已用出 $${q.thirtyDay.costUsd.toFixed(2)} 等价 API 价值 (缓存省 $${q.thirtyDay.cacheSavingsUsd.toFixed(2)})\n`
   );
@@ -138,7 +148,7 @@ for (const key of ['claude', 'gpt', 'antigravity']) {
 console.log(`--- 模型消耗明细 ---`);
 for (const m of snap.models) {
   const tpsStr = m.avgTps > 0 ? `${String(m.avgTps).padStart(5)} tok/s (峰 ${String(m.peakTps).padStart(5)})` : `   -- tok/s           `;
-  const srcTag = m.isExternalApi ? '[API] ' : '';
+  const srcTag = m.isExternalApi ? '[API] ' : m.isGeminiExtraSub ? '[额外订阅] ' : '';
   const orchTurns = (m.orchPlannerTurns || 0) + (m.orchExecutorTurns || 0);
   const orchNote = orchTurns > 0 ? ` | 编排 规${m.orchPlannerTurns || 0}/执${m.orchExecutorTurns || 0}` : '';
   console.log(

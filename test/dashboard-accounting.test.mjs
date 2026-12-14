@@ -194,3 +194,36 @@ test('a shorter archive of an active Codex rollout preserves the complete sessio
   assert.equal(snapshot.totals.turns, 2);
   assert.equal(snapshot.totals.totalTokens, 304);
 });
+
+test('calendar ranges include exactly N local dates and ignore future usage across views', async t => {
+  const { codexRoot, run } = await setup(t);
+  await writeRollout(codexRoot, ROLLOUT, [
+    last('2026-11-29T15:59:59.999Z', 10),
+    last('2026-11-29T16:00:00.000Z', 20),
+    last(SHANGHAI_MIDNIGHT, 30),
+    last('2026-12-06T02:00:00.001Z', 40)
+  ]);
+  const { stdout } = await run(['--input-type=module', '--eval', `
+    const { getDashboardSnapshot, saveUserSettings } = await import('./src/collector.mjs');
+    const read = view => getDashboardSnapshot({ view, days: 7 });
+    const full = await read('full');
+    const overview = await read('overview');
+    const monitor = await read('monitor');
+    saveUserSettings({ visibleSubscriptions: ['gpt','bad','gpt'] });
+    const single = await read('monitor');
+    saveUserSettings({ visibleSubscriptions: [] });
+    const empty = await read('overview');
+    console.log(JSON.stringify([
+      full.totals.gpt.totalTokens, full.tierCostStats.period.turn.summary.totalTokens,
+      overview.totals.gpt.totalTokens, overview.dailySeries.map(d => d.date),
+      'tierCostStats' in overview, 'recentSessions' in monitor,
+      monitor.todayStats.combined.totalTokens, monitor.settings.visibleSubscriptions,
+      single.settings.visibleSubscriptions, empty.settings.visibleSubscriptions,
+      empty.totals.gpt.totalTokens, monitor.quotaStatus.gpt.sevenDay.usedPercentage === full.quotaStatus.gpt.sevenDay.usedPercentage
+    ]));
+  `]);
+  assert.deepEqual(JSON.parse(stdout.trim().split('\n').at(-1)), [
+    50, 50, 50, ['2026-11-30', '2026-12-06'], false, false, 30,
+    ['claude', 'gpt', 'agy-gemini', 'agy-tp'], ['gpt'], [], 50, true
+  ]);
+});

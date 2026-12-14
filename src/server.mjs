@@ -1,18 +1,16 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { exec, execSync, spawn } from 'node:child_process';
-import * as initialCollector from './collector.mjs';
 import { buildWeeklyReport, weeklyReportFilename } from './weekly-report.mjs';
 
-const SERVER_VERSION = 3;
+const SERVER_VERSION = 4;
 const PORT = Number(process.env.PORT || 4321);
 const PUBLIC_DIR = path.resolve(import.meta.dirname, '..', 'public');
 const DATA_DIR = path.resolve(import.meta.dirname, '..', 'data');
 const SERVER_ERROR_LOG = path.join(DATA_DIR, 'server-error.log');
-const COLLECTOR_PATH = path.resolve(import.meta.dirname, 'collector.mjs');
-const PRICING_PATH = path.resolve(import.meta.dirname, 'pricing.mjs');
 const HOOK_SCRIPT_PATH = path.resolve(import.meta.dirname, 'hook-receiver.mjs').replace(/\\/g, '/');
 const FLOATING_BALL_SCRIPT = path.resolve(import.meta.dirname, 'floating-ball.ps1');
 const shouldOpenBrowser = process.argv.includes('--open');
@@ -47,22 +45,93 @@ process.on('unhandledRejection', reason => {
   console.error('[server] unhandledRejection:', reason);
 });
 
-let activeCollector = initialCollector;
-let lastCollectorSig = '';
-try {
-  lastCollectorSig = `${fs.statSync(COLLECTOR_PATH).mtimeMs}:${fs.statSync(PRICING_PATH).mtimeMs}`;
-} catch {}
+// A single worker owns the SQLite cache and quota state. Large synchronous file
+// reads must not stall the HTTP listener or trigger a second service startup.
+// Dispatch one job at a time from a main-thread queue so aborted HTTP snapshot
+// requests (e.g. rapid date switching) can be dropped before entering the worker.
+let collectorWorker;
+let requestId = 0;
+function startCollector() {
+  const worker = new Worker(new URL('./collector-worker.mjs', import.meta.url));
+  let activeJob = null;
+  const queue = [];
 
-async function getCollector() {
-  try {
-    const sig = `${fs.statSync(COLLECTOR_PATH).mtimeMs}:${fs.statSync(PRICING_PATH).mtimeMs}`;
-    if (sig !== lastCollectorSig) {
-      lastCollectorSig = sig;
-      const modUrl = `${pathToFileURL(COLLECTOR_PATH).href}?v=${Date.now()}`;
-      activeCollector = await import(modUrl);
+  function pump() {
+    if (activeJob || queue.length === 0) return;
+    while (queue.length > 0) {
+      const next = queue.shift();
+      if (next.cancelled) continue;
+      activeJob = next;
+      worker.postMessage({ id: next.id, method: next.method, args: next.args });
+      return;
     }
-  } catch {}
-  return activeCollector;
+  }
+
+  worker.on('message', ({ id, value, error }) => {
+    const job = activeJob && activeJob.id === id ? activeJob : null;
+    if (job) {
+      activeJob = null;
+      job.cleanup?.();
+      if (error) job.reject(new Error(error));
+      else job.resolve(value);
+    }
+    pump();
+  });
+  worker.on('error', error => appendServerLog('collector', error));
+  worker.on('exit', code => {
+    if (collectorWorker === call) collectorWorker = null;
+    const err = new Error('Collector stopped (' + code + ')');
+    if (activeJob) {
+      activeJob.cleanup?.();
+      activeJob.reject(err);
+      activeJob = null;
+    }
+    while (queue.length > 0) {
+      const job = queue.shift();
+      job.cleanup?.();
+      if (!job.cancelled) job.reject(err);
+    }
+  });
+  function call(method, args, signal = null) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        const err = new Error('Request aborted');
+        err.code = 'ABORT_ERR';
+        reject(err);
+        return;
+      }
+      const id = ++requestId;
+      const job = { id, method, args, resolve, reject, cancelled: false, cleanup: null };
+      if (signal) {
+        const onAbort = () => {
+          job.cancelled = true;
+          const idx = queue.indexOf(job);
+          if (idx >= 0) {
+            queue.splice(idx, 1);
+            job.cleanup?.();
+            const err = new Error('Request aborted');
+            err.code = 'ABORT_ERR';
+            reject(err);
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        job.cleanup = () => signal.removeEventListener('abort', onAbort);
+      }
+      queue.push(job);
+      pump();
+    });
+  }
+  return call;
+}
+
+function collect(method, ...args) {
+  collectorWorker ??= startCollector();
+  return collectorWorker(method, args, null);
+}
+
+function collectWithSignal(signal, method, ...args) {
+  collectorWorker ??= startCollector();
+  return collectorWorker(method, args, signal);
 }
 
 function launchFloatingBall() {
@@ -155,14 +224,24 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    if (req.method === 'GET' && url.pathname === '/api/snapshot') {
+    if (req.method === 'GET' && ['/api/snapshot', '/api/monitor'].includes(url.pathname)) {
+      const view = url.pathname === '/api/monitor' ? 'monitor'
+        : url.searchParams.get('view') === 'overview' ? 'overview' : 'full';
       const days = url.searchParams.get('days');
       const tz = url.searchParams.get('tz') || null;
       const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
-      const collector = await getCollector();
-      const snapshot = await collector.getDashboardSnapshot({ days, tz, force });
-      snapshot.hookScriptPath = HOOK_SCRIPT_PATH;
-      return sendJson(res, 200, snapshot);
+      const fast = !force && (url.searchParams.get('fast') === '1' || url.searchParams.get('fast') === 'true');
+      const ac = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) ac.abort();
+      });
+      try {
+        const snapshot = await collectWithSignal(ac.signal, 'getDashboardSnapshot', { days, tz, force, fast, view });
+        return sendJson(res, 200, view === 'monitor' ? snapshot : { ...snapshot, hookScriptPath: HOOK_SCRIPT_PATH });
+      } catch (err) {
+        if (err?.code === 'ABORT_ERR') return;
+        throw err;
+      }
     }
 
     if (req.method === 'GET' && url.pathname === '/api/reports/weekly') {
@@ -183,28 +262,24 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/settings') {
       const body = await readJsonBody(req);
-      const collector = await getCollector();
-      const updated = collector.saveUserSettings(body);
+      const updated = await collect('saveUserSettings', body);
       return sendJson(res, 200, { ok: true, settings: updated });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/live-quota') {
       const body = await readJsonBody(req);
       if (!body.platform) return sendJson(res, 400, { error: 'Missing platform' });
-      const collector = await getCollector();
-      const updated = collector.saveLiveQuota(body.platform, body);
+      const updated = await collect('saveLiveQuota', body.platform, body);
       return sendJson(res, 200, { ok: true, liveQuota: updated });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/quota-resets') {
-      const collector = await getCollector();
-      return sendJson(res, 200, { ok: true, quotaResets: collector.getQuotaResetsState() });
+      return sendJson(res, 200, { ok: true, quotaResets: await collect('getQuotaResetsState') });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/quota-sync') {
       const body = await readJsonBody(req);
-      const collector = await getCollector();
-      const result = await collector.syncOfficialQuotasNow({
+      const result = await collect('syncOfficialQuotasNow', {
         pool: body.pool || 'all'
       });
       return sendJson(res, 200, result);
@@ -295,7 +370,8 @@ function isHealthyCurrentServer(info) {
 let portReplaceInProgress = false;
 let portRetryCount = 0;
 
-function killProcessOnPort(port) {
+function killProcessOnPort(port, expectedPid) {
+  if (!Number.isSafeInteger(expectedPid) || expectedPid <= 0 || expectedPid === process.pid) return false;
   try {
     if (process.platform === 'win32') {
       const out = execSync(`netstat -ano -p tcp`, { encoding: 'utf8', timeout: 3000 });
@@ -305,7 +381,7 @@ function killProcessOnPort(port) {
         if (/LISTENING/i.test(line) && addrRe.test(line)) {
           const parts = line.trim().split(/\s+/);
           const pid = Number(parts.at(-1));
-          if (pid && pid !== process.pid) pids.add(pid);
+          if (pid === expectedPid) pids.add(pid);
         }
       }
       for (const pid of pids) {
@@ -315,7 +391,9 @@ function killProcessOnPort(port) {
       }
       return pids.size > 0;
     } else {
-      execSync(`lsof -ti tcp:${port} | xargs kill -9`, { stdio: 'ignore', timeout: 3000 });
+      const listeners = execSync(`lsof -nP -tiTCP:${port} -sTCP:LISTEN`, { encoding: 'utf8', timeout: 3000 });
+      if (!listeners.trim().split(/\s+/).includes(String(expectedPid))) return false;
+      process.kill(expectedPid);
       return true;
     }
   } catch {
@@ -356,9 +434,15 @@ server.on('error', async err => {
       return;
     }
 
+    // A slow or unrelated listener must never be mistaken for a stale dashboard.
+    if (existing?.service !== 'ai-usage-dashboard' || existing.ok !== true) {
+      console.error('端口 ' + PORT + ' 已被占用，未识别到可重启的仪表盘服务。');
+      process.exit(1);
+      return;
+    }
     portReplaceInProgress = true;
     portRetryCount = 0;
-    const killed = killProcessOnPort(PORT);
+    const killed = killProcessOnPort(PORT, existing.pid);
     if (killed) {
       console.log(`  检测到旧版或异常服务占用端口 ${PORT}，正在平滑热替换重启...`);
     }
@@ -431,9 +515,7 @@ async function startMain() {
     console.log(`  浏览器访问地址: ${url}`);
     console.log(`================================================================`);
     // Warm up SQLite cache, session scans & official quota sync immediately in background
-    if (typeof activeCollector.warmUpCollector === 'function') {
-      activeCollector.warmUpCollector().catch(err => appendServerLog('warmUpCollector', err));
-    }
+    collect('warmUpCollector').catch(err => appendServerLog('warmUpCollector', err));
     if (shouldOpenBrowser) {
       openBrowser(url);
     }

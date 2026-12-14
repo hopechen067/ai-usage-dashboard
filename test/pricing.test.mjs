@@ -47,6 +47,54 @@ test('OpenAI aliases keep mini and nearby generations on their own price tiers',
   assert.ok(Math.abs(long.outputCost - 0.0045) < 1e-12);
 });
 
+test('GPT-6.3-Astra resolves to official rates, effort labels, and 272K long-context tier', () => {
+  assert.equal(isKnownModel('gpt-6.3-astra (xHigh)'), true);
+  assert.equal(normalizeModelKey('GPT 6.3 Astra'), 'gpt-6.3-astra');
+  assert.equal(normalizeModelKey('gpt-6-3-astra-high'), 'gpt-6.3-astra');
+
+  const spec = getModelSpec('gpt-6.3-astra (xHigh)', null, {});
+  assert.equal(spec.label, 'GPT-6.3-Astra (xHigh)');
+  assert.equal(spec.family, 'GPT-6.3');
+  assert.equal(spec.quotaWeight, 4.0);
+  assert.deepEqual(rates('gpt-6.3-astra (xHigh)'), [8, 10, 0.4, 40]);
+
+  const standard = calculateTurnCost({
+    model: 'gpt-6.3-astra (xHigh)',
+    inputTokens: 100_000,
+    cacheCreationTokens: 20_000,
+    cacheReadTokens: 152_000,
+    outputTokens: 10_000
+  }, {});
+  assert.equal(standard.pricingTier, 'standard');
+  assert.ok(Math.abs(standard.inputCost - 0.8) < 1e-12);
+  assert.ok(Math.abs(standard.cacheWriteCost - 0.2) < 1e-12);
+  assert.ok(Math.abs(standard.cacheReadCost - 0.0608) < 1e-12);
+  assert.ok(Math.abs(standard.outputCost - 0.4) < 1e-12);
+
+  const long = calculateTurnCost({
+    model: 'gpt-6.3-astra (xHigh)',
+    inputTokens: 100_000,
+    cacheCreationTokens: 20_000,
+    cacheReadTokens: 152_001,
+    outputTokens: 10_000
+  }, {});
+  assert.equal(long.pricingTier, 'long-context');
+  assert.ok(Math.abs(long.inputCost - 1.6) < 1e-12);
+  assert.ok(Math.abs(long.cacheWriteCost - 0.4) < 1e-12);
+  assert.ok(Math.abs(long.cacheReadCost - 152_001 / 1_000_000 * 0.8) < 1e-12);
+  assert.ok(Math.abs(long.outputCost - 0.6) < 1e-12);
+
+  const fast = calculateTurnCost({
+    model: 'gpt-6.3-astra',
+    inputTokens: 1_000_000,
+    outputTokens: 1_000_000,
+    serviceTier: 'fast'
+  }, {});
+  assert.equal(fast.pricingTier, 'fast-long-context');
+  assert.ok(Math.abs(fast.inputCost - 32) < 1e-12);
+  assert.ok(Math.abs(fast.outputCost - 120) < 1e-12);
+});
+
 test('GPT-6.2 Ultrafast switches at Pacific midnight and older supported models use 6x', () => {
   const cost = (model, timestamp, serviceTier) =>
     calculateTurnCost({ model, timestamp, serviceTier, outputTokens: 1_000_000 }, {}).outputCost;
